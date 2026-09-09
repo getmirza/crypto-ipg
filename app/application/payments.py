@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import cast
+from uuid import UUID, uuid4
+
+from app.application.ports import (
+    ApplicationEvent,
+    BlockchainProvider,
+    EventPublisher,
+    PaymentRepository,
+)
+from app.domain.payment import BlockchainTransaction, Network, PaymentIntent, PaymentStatus
+
+
+class PaymentNotFound(LookupError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class CreatePaymentCommand:
+    merchant_id: UUID
+    idempotency_key: str
+    amount: Decimal
+    currency: str
+    network: Network
+    callback_url: str
+
+
+class PaymentService:
+    SUPPORTED_ASSETS = {
+        Network.ETHEREUM: frozenset({"USDT", "USDC", "ETH"}),
+        Network.BSC: frozenset({"USDT", "BNB"}),
+        Network.POLYGON: frozenset({"USDT", "USDC"}),
+        Network.TRON: frozenset({"USDT", "TRX"}),
+    }
+
+    def __init__(
+        self,
+        *,
+        repository: PaymentRepository,
+        providers: Mapping[Network, BlockchainProvider],
+        events: EventPublisher,
+        payment_base_url: str,
+        lifetime: timedelta = timedelta(minutes=30),
+    ) -> None:
+        self.repository = repository
+        self.providers = providers
+        self.events = events
+        self.payment_base_url = payment_base_url.rstrip("/")
+        self.lifetime = lifetime
+
+    async def create(self, command: CreatePaymentCommand) -> PaymentIntent:
+        if command.currency.upper() not in self.SUPPORTED_ASSETS.get(
+            command.network, frozenset()
+        ):
+            raise ValueError(
+                f"{command.currency.upper()} is not supported on {command.network.value}"
+            )
+        existing = await self.repository.find_by_idempotency(
+            command.merchant_id, command.idempotency_key
+        )
+        if existing is not None:
+            same_request = (
+                existing.amount == command.amount
+                and existing.currency == command.currency.upper()
+                and existing.network is command.network
+                and existing.callback_url == command.callback_url
+            )
+            if not same_request:
+                raise ValueError("idempotency key was used for a different request")
+            return existing
+        provider = self.providers.get(command.network)
+        if provider is None:
+            raise ValueError(f"unsupported network: {command.network}")
+        now = datetime.now(UTC)
+        payment_id = uuid4()
+        target = await provider.create_payment_target(payment_id)
+        payment = PaymentIntent.create(
+            payment_id=payment_id,
+            merchant_id=command.merchant_id,
+            idempotency_key=command.idempotency_key,
+            amount=command.amount,
+            currency=command.currency,
+            network=command.network,
+            wallet_address=target.address,
+            callback_url=command.callback_url,
+            now=now,
+            expires_at=now + self.lifetime,
+        )
+        await self.repository.save(payment)
+        await self.events.publish(
+            ApplicationEvent(
+                id=uuid4(),
+                aggregate_id=payment.id,
+                event_type="payment.created",
+                payload={"payment_id": str(payment.id), "network": payment.network.value},
+                occurred_at=now,
+            )
+        )
+        return payment
+
+    async def get(self, payment_id: UUID, merchant_id: UUID) -> PaymentIntent:
+        payment = await self.repository.get(payment_id)
+        if payment is None or payment.merchant_id != merchant_id:
+            raise PaymentNotFound(str(payment_id))
+        return payment
+
+    async def observe_transaction(self, transaction: BlockchainTransaction) -> PaymentIntent:
+        duplicate = await self.repository.find_by_transaction(
+            transaction.network, transaction.tx_hash
+        )
+        if duplicate is not None:
+            return duplicate
+        payment = await self.repository.find_waiting_by_target(
+            transaction.network, transaction.to_address
+        )
+        if payment is None:
+            raise PaymentNotFound("no payment for transaction target")
+        provider = self.providers[transaction.network]
+        if not await provider.validate_transaction(transaction):
+            raise ValueError("provider rejected transaction")
+        payment.detect_transaction(
+            transaction, required_confirmations=provider.required_confirmations
+        )
+        await self.repository.save(payment)
+        await self.events.publish(
+            ApplicationEvent(
+                id=uuid4(),
+                aggregate_id=payment.id,
+                event_type="payment.transaction_detected",
+                payload={"payment_id": str(payment.id), "tx_hash": transaction.tx_hash},
+                occurred_at=transaction.observed_at,
+            )
+        )
+        if payment.status is PaymentStatus.PAID:
+            await self._publish_paid(payment)
+        return payment
+
+    async def update_confirmations(
+        self, network: Network, tx_hash: str, confirmations: int
+    ) -> PaymentIntent:
+        payment = await self.repository.find_by_transaction(network, tx_hash)
+        if payment is None:
+            raise PaymentNotFound(tx_hash)
+        provider = self.providers[network]
+        became_paid = payment.update_confirmations(
+            confirmations,
+            required_confirmations=provider.required_confirmations,
+            now=datetime.now(UTC),
+        )
+        await self.repository.save(payment)
+        await self.events.publish(
+            ApplicationEvent(
+                id=uuid4(),
+                aggregate_id=payment.id,
+                event_type="payment.confirmations_updated",
+                payload={
+                    "payment_id": str(payment.id),
+                    "tx_hash": tx_hash,
+                    "confirmations": confirmations,
+                },
+                occurred_at=payment.updated_at,
+            )
+        )
+        if became_paid:
+            await self._publish_paid(payment)
+        return payment
+
+    async def expire(self, now: datetime | None = None) -> int:
+        # SQL workers use a repository-specific query; this method intentionally
+        # handles known in-memory items through a common optional iterator.
+        current = now or datetime.now(UTC)
+        all_payments = cast(
+            Callable[[], list[PaymentIntent]], getattr(self.repository, "all", lambda: [])
+        )
+        candidates: list[PaymentIntent] = all_payments()
+        expired = 0
+        for payment in candidates:
+            if payment.expire(current):
+                await self.repository.save(payment)
+                await self.events.publish(
+                    ApplicationEvent(
+                        id=uuid4(),
+                        aggregate_id=payment.id,
+                        event_type="payment.expired",
+                        payload={"payment_id": str(payment.id)},
+                        occurred_at=current,
+                    )
+                )
+                expired += 1
+        return expired
+
+    async def _publish_paid(self, payment: PaymentIntent) -> None:
+        assert payment.transaction is not None
+        await self.events.publish(
+            ApplicationEvent(
+                id=uuid4(),
+                aggregate_id=payment.id,
+                event_type="payment.paid",
+                payload={
+                    "id": f"pay_{payment.id.hex}",
+                    "status": "paid",
+                    "network": payment.network.value,
+                    "tx_hash": payment.transaction.tx_hash,
+                    "callback_url": payment.callback_url,
+                },
+                occurred_at=payment.updated_at,
+            )
+        )
+        await self.events.publish(
+            ApplicationEvent(
+                id=uuid4(),
+                aggregate_id=payment.id,
+                event_type="accounting.payment_received",
+                payload={
+                    "payment_id": str(payment.id),
+                    "merchant_id": str(payment.merchant_id),
+                    "amount": str(payment.amount),
+                    "currency": payment.currency,
+                    "network": payment.network.value,
+                    "tx_hash": payment.transaction.tx_hash,
+                },
+                occurred_at=payment.updated_at,
+            )
+        )

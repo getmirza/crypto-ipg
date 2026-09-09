@@ -1,0 +1,63 @@
+services:
+  app:
+    image: ${CRYPTO_IPG_IMAGE_REF:-ghcr.io/ice-exchange/crypto-ipg:latest}
+    build: app
+    pull_policy: missing
+    restart: unless-stopped
+    init: true
+    hostname: ${PROJECT_NAME}
+    env_file:
+      - .env
+    environment:
+      VAULT_TOKEN_FILE: /run/secrets/vault-token
+    volumes:
+      - wallet-data:/var/lib/crypto-ipg
+      - type: bind
+        source: ${VAULT_TOKEN_HOST_FILE:-/dev/null}
+        target: /run/secrets/vault-token
+        read_only: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen(
+          'http://127.0.0.1:8000/api/crypto/v1/ready', timeout=3)
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - traefik-net
+      - mongo-net
+      - gateway-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.${PROJECT_NAME}.entrypoints=web"
+      - "traefik.http.routers.${PROJECT_NAME}.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.entrypoints=websecure"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.tls=true"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.tls.certresolver=letsencrypt"
+      - "traefik.http.services.${PROJECT_NAME}.loadbalancer.server.port=8000"
+      - "traefik.docker.network=traefik-net"
+
+networks:
+  traefik-net:
+    external: true
+  mongo-net:
+    external: true
+  gateway-net:
+    external: true
+
+volumes:
+  wallet-data:
