@@ -389,12 +389,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/6b/b0/e595ce2a2527e169c
 
 [[package]]
 name = "crypto-ipg"
-version = "0.1.1"
+version = "0.1.2"
 source = { virtual = "." }
 dependencies = [
     { name = "bip-utils" },
     { name = "cryptography" },
-    { name = "fastapi-mongo-base" },
+    { name = "fastapi-mongo-base", extra = ["sentry"] },
     { name = "httpx" },
     { name = "hvac" },
     { name = "uvicorn", extra = ["standard"] },
@@ -414,7 +414,7 @@ dev = [
 requires-dist = [
     { name = "bip-utils", specifier = ">=2.10,<3" },
     { name = "cryptography", specifier = ">=45,<47" },
-    { name = "fastapi-mongo-base", specifier = ">=1.5.7,<2" },
+    { name = "fastapi-mongo-base", extras = ["sentry"], specifier = ">=1.5.7,<2" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "hvac", specifier = ">=2.3,<3" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.35,<1" },
@@ -577,6 +577,11 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/34/fd/75b8396099d0d136417dcf081d8b0c24d11b657d83ebbee81023dd62f6db/fastapi_mongo_base-1.8.4.tar.gz", hash = "sha256:fa5644b3393bfb76d035415790d73d4501b22790101de6a244e3efe02002ccf6", size = 111102, upload-time = "2026-07-26T14:03:16.066Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/11/13/c9acf79c1d1df448818aacb42542984d527a596b28399dec7eb9d92f95d4/fastapi_mongo_base-1.8.4-py3-none-any.whl", hash = "sha256:54d3edcfa884bd51360d0a166f11177780db42b873b5fec90f9a2a44cd32e5ea", size = 83515, upload-time = "2026-07-26T14:03:14.5Z" },
+]
+
+[package.optional-dependencies]
+sentry = [
+    { name = "sentry-sdk", extra = ["fastapi"] },
 ]
 
 [[package]]
@@ -1366,6 +1371,24 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/6f/9b/07195878aa25fe6ed209ec74bc55ae3e3d263b60a489c6e73fdca3c8fe05/sentinels-1.1.1.tar.gz", hash = "sha256:3c2f64f754187c19e0a1a029b148b74cf58dd12ec27b4e19c0e5d6e22b5a9a86", size = 4393, upload-time = "2025-08-12T07:57:50.26Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/49/65/dea992c6a97074f6d8ff9eab34741298cac2ce23e2b6c74fb7d08afdf85c/sentinels-1.1.1-py3-none-any.whl", hash = "sha256:835d3b28f3b47f5284afa4bf2db6e00f2dc5f80f9923d4b7e7aeeeccf6146a11", size = 3744, upload-time = "2025-08-12T07:57:48.858Z" },
+]
+
+[[package]]
+name = "sentry-sdk"
+version = "2.69.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/10/16/85874f5e51f8d0767ee8c4b4c460c5ea2bc8a1b613d641d9d9577ba39d3a/sentry_sdk-2.69.1.tar.gz", hash = "sha256:f9284b417540b0784b994fa021eb6f1e30ae1cce593d83541274d03c93966eff", size = 1043599, upload-time = "2026-09-08T14:18:19.505Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/43/eb/17040f8a60c300fe4cc349088d3e351b88812f478b57a0af05a49af7cb7c/sentry_sdk-2.69.1-py3-none-any.whl", hash = "sha256:2d2556d9a14db548982b914cbed2a2dc07b6e55d941a620752f89a2afccfd78d", size = 528587, upload-time = "2026-09-08T14:18:18.151Z" },
+]
+
+[package.optional-dependencies]
+fastapi = [
+    { name = "fastapi" },
 ]
 
 [[package]]

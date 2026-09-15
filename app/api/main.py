@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi_mongo_base.core import app_factory
+from fastapi_mongo_base.monitoring.sentry import setup_sentry
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, PlainSerializer
 
 from app.application.payments import CreatePaymentCommand, PaymentNotFound, PaymentService
@@ -13,6 +14,7 @@ from app.application.rates import RateService, RateUnavailable, UnsupportedCurre
 from app.config import Settings
 from app.domain.payment import BlockchainTransaction, Network, PaymentIntent
 from app.infrastructure.markets import HttpMarketFeed
+from app.monitoring.sentry_budget import configure_sentry_event_budget
 
 DecStr = Annotated[
     Decimal,
@@ -146,11 +148,20 @@ def create_app(
     rate_service: RateService | None = None,
 ) -> FastAPI:
     active_settings = settings or Settings()
+    # fmb 1.8.4 exposes setup_sentry but does not invoke it from create_app.
+    if setup_sentry(active_settings):
+        configure_sentry_event_budget(active_settings.sentry_error_cooldown_seconds)
+        print(
+            f"[crypto-ipg] Sentry initialized "
+            f"(environment={active_settings.sentry_environment}, "
+            f"release={active_settings.sentry_release})",
+            flush=True,
+        )
     rates = rate_service or _rate_service_from_settings(active_settings)
     app = app_factory.create_app(
         settings=active_settings,
         title="Crypto IPG",
-        version="0.1.1",
+        version="0.1.2",
         worker=worker,
         init_functions=init_functions,
     )

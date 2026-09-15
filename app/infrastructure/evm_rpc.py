@@ -9,6 +9,13 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 
 from app.domain.payment import BlockchainTransaction, Network
+from app.infrastructure.rpc_errors import (
+    CursorStaleError,
+    TransientRpcError,
+    is_cursor_stale_message,
+    is_transient_http_status,
+    is_transient_rpc_message,
+)
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
@@ -29,11 +36,14 @@ class EvmRpcGateway:
         native_currency: str,
         client: httpx.AsyncClient | None = None,
         max_blocks_per_scan: int = 100,
+        head_safety_blocks: int = 12,
     ) -> None:
         if network not in {Network.ETHEREUM, Network.BSC, Network.POLYGON}:
             raise ValueError("EVM gateway requires an EVM network")
         self.network = network
         self.rpc_url = rpc_url
+        if head_safety_blocks < 0:
+            raise ValueError("head_safety_blocks must be non-negative")
         self.tokens = {
             symbol.upper(): TokenContract(config.address.lower(), config.decimals)
             for symbol, config in tokens.items()
@@ -41,17 +51,36 @@ class EvmRpcGateway:
         self.native_currency = native_currency
         self.client = client or httpx.AsyncClient(timeout=20)
         self.max_blocks_per_scan = max_blocks_per_scan
+        self.head_safety_blocks = head_safety_blocks
         self.last_scanned_block: int | None = None
 
     async def _rpc(self, method: str, params: list[Any]) -> Any:
-        response = await self.client.post(
-            self.rpc_url,
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        )
-        response.raise_for_status()
+        try:
+            response = await self.client.post(
+                self.rpc_url,
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if is_transient_http_status(status_code):
+                raise TransientRpcError(
+                    f"{self.network.value} RPC HTTP {status_code}"
+                ) from exc
+            raise
+        except httpx.RequestError as exc:
+            raise TransientRpcError(
+                f"{self.network.value} RPC request failed: {exc}"
+            ) from exc
         payload = response.json()
-        if payload.get("error"):
-            raise RuntimeError(f"{self.network.value} RPC error: {payload['error']}")
+        error = payload.get("error")
+        if error:
+            message = f"{self.network.value} RPC error: {error}"
+            if is_cursor_stale_message(str(error)):
+                raise CursorStaleError(message)
+            if is_transient_rpc_message(str(error)):
+                raise TransientRpcError(message)
+            raise RuntimeError(message)
         return payload.get("result")
 
     async def latest_block(self) -> int:
@@ -63,8 +92,9 @@ class EvmRpcGateway:
         if network is not self.network:
             raise ValueError("network does not match gateway")
         latest = await self.latest_block()
-        start = latest if after_block is None else after_block + 1
-        end = min(latest, start + self.max_blocks_per_scan - 1)
+        safe_latest = max(0, latest - self.head_safety_blocks)
+        start = safe_latest if after_block is None else after_block + 1
+        end = min(safe_latest, start + self.max_blocks_per_scan - 1)
         if start > end:
             self.last_scanned_block = after_block
             return []

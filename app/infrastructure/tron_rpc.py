@@ -12,6 +12,12 @@ from bip_utils import TrxAddrDecoder
 
 from app.domain.payment import BlockchainTransaction, Network
 from app.infrastructure.evm_rpc import TRANSFER_TOPIC
+from app.infrastructure.rpc_errors import (
+    CursorStaleError,
+    TransientRpcError,
+    is_cursor_stale_message,
+    is_transient_http_status,
+)
 
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -69,9 +75,24 @@ class TronRpcGateway:
         self.last_scanned_block: int | None = None
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = await self.client.post(f"{self.rpc_url}{path}", json=payload)
-        response.raise_for_status()
-        return cast(dict[str, Any], response.json())
+        try:
+            response = await self.client.post(f"{self.rpc_url}{path}", json=payload)
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if is_transient_http_status(status_code):
+                raise TransientRpcError(f"TRON RPC HTTP {status_code}") from exc
+            raise
+        except httpx.RequestError as exc:
+            raise TransientRpcError(f"TRON RPC request failed: {exc}") from exc
+        body = cast(dict[str, Any], response.json())
+        error = body.get("Error") or body.get("error")
+        if error:
+            message = f"TRON RPC error: {error}"
+            if is_cursor_stale_message(str(error)):
+                raise CursorStaleError(message)
+            raise RuntimeError(message)
+        return body
 
     async def latest_block(self) -> int:
         block = await self._post("/wallet/getnowblock", {})

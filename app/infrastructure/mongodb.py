@@ -267,6 +267,24 @@ class MongoChainCursorRepository:
             cursor.block_number = block_number
             await cursor.save()
 
+    async def reset(self, network: Network, block_number: int | None) -> None:
+        cursor = await ChainCursorDocument.find_one(
+            ChainCursorDocument.network == network
+        )
+        if block_number is None:
+            if cursor is not None:
+                await cursor.delete()
+            return
+        if cursor is None:
+            await ChainCursorDocument(
+                uid=f"cursor-{network.value.lower()}",
+                network=network,
+                block_number=block_number,
+            ).insert()
+            return
+        cursor.block_number = block_number
+        await cursor.save()
+
 
 class MongoPaymentRepository:
     async def get(self, payment_id: UUID) -> PaymentIntent | None:

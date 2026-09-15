@@ -44,6 +44,8 @@ def build_app() -> object:
         network=Network.ETHEREUM,
         rpc_url=settings.ethereum_rpc_url,
         native_currency="ETH",
+        head_safety_blocks=settings.watcher_head_safety_blocks,
+        max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
         tokens={
             "USDT": TokenContract(
                 "0xdAC17F958D2ee523a2206206994597C13D831ec7", 6
@@ -57,6 +59,8 @@ def build_app() -> object:
         network=Network.BSC,
         rpc_url=settings.bsc_rpc_url,
         native_currency="BNB",
+        head_safety_blocks=settings.watcher_head_safety_blocks,
+        max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
         tokens={
             "USDT": TokenContract(
                 "0x55d398326f99059fF775485246999027B3197955", 18
@@ -67,6 +71,8 @@ def build_app() -> object:
         network=Network.POLYGON,
         rpc_url=settings.polygon_rpc_url,
         native_currency="POL",
+        head_safety_blocks=settings.watcher_head_safety_blocks,
+        max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
         tokens={
             "USDT": TokenContract(
                 "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6
@@ -105,6 +111,11 @@ def build_app() -> object:
             for provider in providers.values()
         ],
         interval_seconds=settings.watcher_interval_seconds,
+        backoff_initial_seconds=settings.watcher_backoff_initial_seconds,
+        backoff_factor=settings.watcher_backoff_factor,
+        backoff_max_seconds=settings.watcher_backoff_max_seconds,
+        cursor_reorg_safety_blocks=settings.watcher_cursor_reorg_safety_blocks,
+        error_log_cooldown_seconds=settings.watcher_error_log_cooldown_seconds,
     )
     return create_app(
         payment_service=service,

@@ -21,11 +21,11 @@ class Settings(config.Settings):
     # fastapi-mongo-base uses project_name as the MongoDB database name.
     project_name: str = "crypto_ipg"
     base_path: str = "/api/crypto/v1"
-    root_url: str = os.getenv("ROOT_URL", "https://crypto.uln.me")
+    root_url: str = os.getenv("ROOT_URL", "https://getmirza.ir")
     mongo_uri: str | None = os.getenv("MONGO_URI", "mongodb://mongo:27017/crypto_ipg")
     redis_uri: str | None = os.getenv("REDIS_URI", "redis://redis:6379/0")
     payment_base_url: str = os.getenv(
-        "PAYMENT_BASE_URL", "https://crypto.uln.me/pay"
+        "PAYMENT_BASE_URL", "https://getmirza.ir/api/crypto/v1"
     )
     api_key: str = os.getenv("API_KEY", "local-development-key")
     merchant_id: str = os.getenv(
@@ -45,19 +45,41 @@ class Settings(config.Settings):
         os.getenv("VAULT_ALLOW_FILE_FALLBACK", "true").lower() == "true"
     )
     ethereum_rpc_url: str = os.getenv(
-        "ETHEREUM_RPC_URL", "https://rpc.flashbots.net"
+        "ETHEREUM_RPC_URL", "https://ethereum.publicnode.com"
     )
     bsc_rpc_url: str = os.getenv(
-        "BSC_RPC_URL", "https://bsc-rpc.publicnode.com"
+        "BSC_RPC_URL", "https://rpc-bsc.48.club"
     )
     polygon_rpc_url: str = os.getenv(
-        "POLYGON_RPC_URL", "https://polygon-bor-rpc.publicnode.com"
+        "POLYGON_RPC_URL", "https://polygon-bor.publicnode.com"
     )
     tron_rpc_url: str = os.getenv(
         "TRON_RPC_URL", "https://tron-rpc.publicnode.com"
     )
     tron_api_key: str | None = os.getenv("TRON_API_KEY")
     watcher_interval_seconds: float = float(os.getenv("WATCHER_INTERVAL_SECONDS", "5"))
+    watcher_max_blocks_per_scan: int = int(
+        os.getenv("WATCHER_MAX_BLOCKS_PER_SCAN", "20")
+    )
+    watcher_backoff_initial_seconds: float = float(
+        os.getenv("WATCHER_BACKOFF_INITIAL_SECONDS", "15")
+    )
+    watcher_backoff_factor: float = float(os.getenv("WATCHER_BACKOFF_FACTOR", "2"))
+    watcher_backoff_max_seconds: float = float(
+        os.getenv("WATCHER_BACKOFF_MAX_SECONDS", "300")
+    )
+    watcher_cursor_reorg_safety_blocks: int = int(
+        os.getenv("WATCHER_CURSOR_REORG_SAFETY_BLOCKS", "32")
+    )
+    watcher_error_log_cooldown_seconds: float = float(
+        os.getenv("WATCHER_ERROR_LOG_COOLDOWN_SECONDS", "300")
+    )
+    watcher_head_safety_blocks: int = int(
+        os.getenv("WATCHER_HEAD_SAFETY_BLOCKS", "12")
+    )
+    sentry_error_cooldown_seconds: float = float(
+        os.getenv("SENTRY_ERROR_COOLDOWN_SECONDS", "300")
+    )
     coin_usd: Decimal = Decimal(os.getenv("COIN_USD", "0.01"))
     rate_cache_seconds: float = float(os.getenv("RATE_CACHE_SECONDS", "30"))
     rate_stale_after_seconds: float = float(
