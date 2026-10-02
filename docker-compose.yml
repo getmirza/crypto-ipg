@@ -42,13 +42,20 @@ services:
       - gateway-net
     labels:
       - "traefik.enable=true"
+      # The Traefik service name must differ from the root stack's `crypto-ipg`
+      # service. Traefik merges same-named services, which would route root
+      # traffic to this stack's separate wallet-data volume.
+      # Source: the root stack's `crypto-ipg` Traefik service. Checked only
+      # that `docker compose config` renders the distinct name.
       - "traefik.http.routers.${PROJECT_NAME}.entrypoints=web"
       - "traefik.http.routers.${PROJECT_NAME}.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.${PROJECT_NAME}.service=${PROJECT_NAME}-standalone"
       - "traefik.http.routers.${PROJECT_NAME}-secure.entrypoints=websecure"
       - "traefik.http.routers.${PROJECT_NAME}-secure.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.${PROJECT_NAME}-secure.service=${PROJECT_NAME}-standalone"
       - "traefik.http.routers.${PROJECT_NAME}-secure.tls=true"
       - "traefik.http.routers.${PROJECT_NAME}-secure.tls.certresolver=letsencrypt"
-      - "traefik.http.services.${PROJECT_NAME}.loadbalancer.server.port=8000"
+      - "traefik.http.services.${PROJECT_NAME}-standalone.loadbalancer.server.port=8000"
       - "traefik.docker.network=traefik-net"
 
 networks:
