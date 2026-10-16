@@ -15,6 +15,7 @@ from app.config import Settings
 from app.domain.payment import BlockchainTransaction, Network, PaymentIntent
 from app.infrastructure.markets import HttpMarketFeed
 from app.monitoring.sentry_budget import configure_sentry_event_budget
+from app.tracing import install_tracing
 
 DecStr = Annotated[
     Decimal,
@@ -165,6 +166,7 @@ def create_app(
         worker=worker,
         init_functions=init_functions,
     )
+    install_tracing(app)
     router = APIRouter()
 
     async def merchant(
