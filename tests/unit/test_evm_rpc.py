@@ -86,6 +86,68 @@ async def test_scans_native_and_erc20_transfers() -> None:
     assert all(tx.confirmations == 2 for tx in transactions)
 
 
+async def test_splits_provider_limited_log_ranges_without_advancing_cursor_early() -> None:
+    requested: list[tuple[int, int]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "eth_getLogs":
+            filt = payload["params"][0]
+            start = int(filt["fromBlock"], 16)
+            end = int(filt["toBlock"], 16)
+            requested.append((start, end))
+            if end - start + 1 > 4:
+                return httpx.Response(200, json={"error": {"code": -32000, "message": "invalid block range params"}})
+            return httpx.Response(200, json={"result": []})
+        if payload["method"] == "eth_blockNumber":
+            return httpx.Response(200, json={"result": "0x6f"})
+        if payload["method"] == "eth_getBlockByNumber":
+            block = int(payload["params"][0], 16)
+            return httpx.Response(200, json={"result": {
+                "number": hex(block), "timestamp": "0x65920080",
+                "transactions": [],
+            }})
+        raise AssertionError(payload["method"])
+
+    gateway = EvmRpcGateway(
+        network=Network.POLYGON, rpc_url="https://rpc.example",
+        tokens={"USDC": TokenContract("0x2222222222222222222222222222222222222222", 6)},
+        native_currency="POL", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        max_blocks_per_scan=10, head_safety_blocks=0,
+    )
+
+    assert await gateway.scan(Network.POLYGON, after_block=99) == []
+    assert gateway.last_scanned_block == 109
+    assert requested[0] == (100, 109)
+    assert all(end - start + 1 <= 4 for start, end in requested[1:])
+    assert [(start, end) for start, end in requested[1:]] == [
+        (100, 104), (100, 101), (102, 104), (105, 109), (105, 107), (108, 109),
+    ]
+
+
+async def test_single_block_log_range_error_remains_visible_to_watcher():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "eth_blockNumber":
+            result = "0x64"
+            return httpx.Response(200, json={"result": result})
+        if payload["method"] == "eth_getBlockByNumber":
+            number = payload["params"][0]
+            return httpx.Response(200, json={"result": {
+                "number": number, "timestamp": "0x65920080", "transactions": [],
+            }})
+        return httpx.Response(200, json={"error": {"code": -32000, "message": "invalid block range params"}})
+
+    gateway = EvmRpcGateway(
+        network=Network.POLYGON, rpc_url="https://rpc.example",
+        tokens={"USDC": TokenContract("0x2222222222222222222222222222222222222222", 6)},
+        native_currency="POL", client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        max_blocks_per_scan=1, head_safety_blocks=0,
+    )
+    with pytest.raises(RuntimeError, match="invalid block range params"):
+        await gateway.scan(Network.POLYGON, after_block=99)
+
+
 async def test_scan_does_not_query_blocks_beyond_safe_head() -> None:
     requested_blocks: list[int] = []
 
