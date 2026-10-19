@@ -125,16 +125,9 @@ class EvmRpcGateway:
                 )
             last_processed = block_number
         if self.tokens and last_processed is not None and last_processed >= start:
-            logs = await self._rpc(
-                "eth_getLogs",
-                [
-                    {
-                        "fromBlock": hex(start),
-                        "toBlock": hex(last_processed),
-                        "address": [token.address for token in self.tokens.values()],
-                        "topics": [TRANSFER_TOPIC],
-                    }
-                ],
+            logs = await self._get_logs_range(
+                start, last_processed,
+                [token.address for token in self.tokens.values()],
             )
             contracts = {token.address: (symbol, token) for symbol, token in self.tokens.items()}
             for log in logs:
@@ -169,6 +162,28 @@ class EvmRpcGateway:
                 )
         self.last_scanned_block = last_processed
         return transactions
+
+    async def _get_logs_range(
+        self, start: int, end: int, addresses: list[str]
+    ) -> list[dict[str, Any]]:
+        """Split a provider-rejected event range without advancing the cursor."""
+        try:
+            return await self._rpc("eth_getLogs", [{
+                "fromBlock": hex(start), "toBlock": hex(end),
+                "address": addresses, "topics": [TRANSFER_TOPIC],
+            }])
+        except RuntimeError as exc:
+            detail = str(exc).lower()
+            range_rejected = (
+                any(term in detail for term in ("block range", "range params", "range parameter"))
+                and any(word in detail for word in ("invalid", "exceed", "too large", "limit", "params"))
+            )
+            if not range_rejected or start >= end:
+                raise
+            midpoint = start + (end - start) // 2
+            left = await self._get_logs_range(start, midpoint, addresses)
+            right = await self._get_logs_range(midpoint + 1, end, addresses)
+            return [*left, *right]
 
     async def confirmations(self, network: Network, tx_hash: str) -> int:
         transaction = await self._rpc("eth_getTransactionByHash", [tx_hash])

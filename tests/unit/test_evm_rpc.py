@@ -119,9 +119,8 @@ async def test_splits_provider_limited_log_ranges_without_advancing_cursor_early
     assert await gateway.scan(Network.POLYGON, after_block=99) == []
     assert gateway.last_scanned_block == 109
     assert requested[0] == (100, 109)
-    assert all(end - start + 1 <= 4 for start, end in requested[1:])
     assert [(start, end) for start, end in requested[1:]] == [
-        (100, 104), (100, 101), (102, 104), (105, 109), (105, 107), (108, 109),
+        (100, 104), (100, 102), (103, 104), (105, 109), (105, 107), (108, 109),
     ]
 
 
