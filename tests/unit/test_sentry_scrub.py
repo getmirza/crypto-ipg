@@ -5,6 +5,9 @@ import httpx
 import pytest
 import sentry_sdk
 import sentry_sdk.scope
+from sentry_sdk.integrations.httpx import HttpxIntegration
+from sentry_sdk.transport import Transport
+
 from app.domain.payment import Network
 from app.infrastructure.evm_rpc import EvmRpcGateway
 from app.infrastructure.rpc_errors import RpcResponseError
@@ -14,8 +17,6 @@ from app.monitoring.sentry_scrub import (
     scrub,
     url_secrets,
 )
-from sentry_sdk.integrations.httpx import HttpxIntegration
-from sentry_sdk.transport import Transport
 
 _PATH_KEY = "0123456789abcdef0123456789abcdef"
 _QUERY_KEY = "s3cr3t-query-key"
