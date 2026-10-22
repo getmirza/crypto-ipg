@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 from app.application.payments import PaymentNotFound, PaymentService, TransferRejected
 from app.application.ports import BlockchainProvider, ChainCursorRepository
-from app.domain.payment import Network
+from app.domain.payment import Network, PaymentStatus
 from app.infrastructure.rpc_errors import (
     CursorStaleError,
     HistoryUnavailableError,
@@ -238,8 +238,15 @@ class TransactionWatcher:
     @staticmethod
     def _log_rejected(exc: TransferRejected) -> None:
         transaction = exc.transaction
-        # A failed on-chain transaction moved no funds; everything else did.
-        level = logging.WARNING if exc.reason == "transaction_failed" else logging.ERROR
+        # A failed on-chain transaction moved no funds. Another asset sent to
+        # an address whose payment is already PAID is usually the gas top-up
+        # for a manual sweep. Both are recorded but are not alerts.
+        routine = exc.reason == "transaction_failed" or (
+            exc.reason == "payment_not_waiting"
+            and exc.payment_status is PaymentStatus.PAID
+            and transaction.currency.upper() != exc.expected_currency
+        )
+        level = logging.WARNING if routine else logging.ERROR
         logging.log(
             level,
             "Rejected %s transfer %s to payment %s (%s: %s): received %s %s, "
@@ -256,6 +263,12 @@ class TransactionWatcher:
         )
 
     async def reset_cursor_near_tip(self, *, safety_blocks: int) -> int:
+        """
+        Move the cursor back to ``safety_blocks`` below the tip.
+
+        Only reached through CursorStaleError, which no gateway raises any
+        more; it stays as the guarded operator path and never moves forward.
+        """
         latest = await self.provider.latest_block()
         reset_to = max(0, latest - safety_blocks)
         if self.cursor_repository is not None:

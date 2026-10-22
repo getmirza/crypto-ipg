@@ -16,6 +16,7 @@ from app.config import Settings
 from app.domain.payment import BlockchainTransaction, Network, PaymentIntent
 from app.infrastructure.markets import HttpMarketFeed
 from app.monitoring.sentry_budget import configure_sentry_event_budget
+from app.monitoring.sentry_scrub import configure_sentry_secret_scrubber
 from app.tracing import install_tracing
 
 DecStr = Annotated[
@@ -154,6 +155,15 @@ def create_app(
     # fmb 1.8.4 exposes setup_sentry but does not invoke it from create_app.
     if setup_sentry(active_settings):
         configure_sentry_event_budget(active_settings.sentry_error_cooldown_seconds)
+        configure_sentry_secret_scrubber(
+            (
+                *active_settings.ethereum_rpc_urls,
+                *active_settings.bsc_rpc_urls,
+                *active_settings.polygon_rpc_urls,
+                *active_settings.tron_rpc_urls,
+            ),
+            extra=(active_settings.tron_api_key,),
+        )
         print(
             f"[crypto-ipg] Sentry initialized "
             f"(environment={active_settings.sentry_environment}, "

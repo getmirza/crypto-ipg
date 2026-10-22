@@ -24,7 +24,18 @@ _NODE_BEHIND_LOG_MARKERS = (
 )
 
 _TRANSIENT_HTTP_STATUSES = frozenset({403, 429})
-_TRANSIENT_RPC_MARKERS = ("limit exceeded", "rate limit", "too many requests")
+_TRANSIENT_RPC_MARKERS = (
+    "limit exceeded",
+    "rate limit",
+    "too many requests",
+    # dRPC: "Temporary internal error. Please retry" and
+    # "Request timeout on the free plan, please upgrade to paid plan"
+    "please retry",
+    "try again",
+    "temporar",
+    "timeout",
+    "timed out",
+)
 
 
 class RpcError(Exception):
@@ -43,8 +54,27 @@ class HistoryUnavailableError(RpcError):
     """The endpoint cannot serve blocks the cursor still has to scan (pruned node)."""
 
 
+class RpcResponseError(RpcError, RuntimeError):
+    """
+    An RPC error we do not classify.
+
+    Another endpoint is tried first; if every endpoint fails it is reported as
+    an unexpected watcher failure (ERROR).
+    """
+
+
+class EndpointMisconfiguredError(RpcError):
+    """The endpoint serves another chain or would silently drop logs; never use it."""
+
+
 class CursorStaleError(RpcError):
-    """Cursor is ahead of the chain tip; the watcher may only move it backwards."""
+    """
+    Cursor is ahead of the chain tip; the watcher may only move it backwards.
+
+    No gateway raises this any more: every range error is a lagging backend
+    (NodeBehindError). It is kept for an operator-driven reset, which still
+    refuses to move the cursor forward.
+    """
 
 
 def is_history_unavailable_message(message: str) -> bool:

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, NoReturn, TypeVar
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -13,8 +14,11 @@ import httpx
 from app.domain.payment import BlockchainTransaction, Network
 from app.infrastructure.rpc_endpoints import RpcEndpointPool
 from app.infrastructure.rpc_errors import (
+    EndpointMisconfiguredError,
     HistoryUnavailableError,
     NodeBehindError,
+    RpcError,
+    RpcResponseError,
     TransientRpcError,
     endpoint_label,
     is_history_unavailable_message,
@@ -24,6 +28,12 @@ from app.infrastructure.rpc_errors import (
 )
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+# A block number no backend has reached yet, used to check that an endpoint
+# refuses log queries past its head instead of answering them partially.
+_PROBE_BLOCKS_PAST_HEAD = 1_000
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,10 +56,16 @@ class EvmRpcGateway:
         history_unavailable_after_blocks: int = 1000,
         log_retry_delays: Sequence[float] = (0.5, 1.0),
         failover_cooldown_seconds: float = 60.0,
+        chain_id: int | None = None,
     ) -> None:
         if network not in {Network.ETHEREUM, Network.BSC, Network.POLYGON}:
             raise ValueError("EVM gateway requires an EVM network")
         self.network = network
+        # When set, every endpoint is checked once before first use: it must
+        # serve this chain and refuse eth_getLogs ranges past its head.
+        self.chain_id = chain_id
+        self._verified_endpoints: set[str] = set()
+        self._unusable_endpoints: dict[str, str] = {}
         self.endpoints = RpcEndpointPool(
             rpc_url, name=network.value, cooldown_seconds=failover_cooldown_seconds
         )
@@ -92,7 +108,7 @@ class EvmRpcGateway:
             # in its message.
             if is_transient_http_status(status_code):
                 raise TransientRpcError(message) from None
-            raise RuntimeError(message) from None
+            raise RpcResponseError(message) from None
         except httpx.RequestError as exc:
             # str() of timeouts is empty, so the class name carries the cause.
             raise TransientRpcError(
@@ -115,14 +131,85 @@ class EvmRpcGateway:
                 raise NodeBehindError(message)
             if is_transient_rpc_message(text):
                 raise TransientRpcError(message)
-            raise RuntimeError(message)
+            raise RpcResponseError(message)
         return payload.get("result")
+
+    async def _call(self, operation: Callable[[str], Awaitable[T]]) -> T:
+        async def verified(url: str) -> T:
+            await self._verify_endpoint(url)
+            return await operation(url)
+
+        return await self.endpoints.call(verified)
+
+    async def _verify_endpoint(self, url: str) -> None:
+        """
+        Refuse an endpoint that would scan the wrong chain or drop logs.
+
+        A fallback on another chain would scan "successfully" and move the
+        cursor. An endpoint that answers eth_getLogs for blocks past its head
+        (dRPC does) returns a partial answer whenever its backend lags, so
+        transfers in the missing blocks would be skipped for good.
+        """
+        if self.chain_id is None or url in self._verified_endpoints:
+            return
+        if url in self._unusable_endpoints:
+            raise EndpointMisconfiguredError(self._unusable_endpoints[url])
+        host = endpoint_label(url)
+        raw_chain_id = await self._rpc(url, "eth_chainId", [])
+        try:
+            reported = int(str(raw_chain_id), 16)
+        except ValueError:
+            raise TransientRpcError(
+                f"{self.network.value} RPC {host} returned no chain id"
+            ) from None
+        if reported != self.chain_id:
+            self._reject_endpoint(
+                url,
+                f"{self.network.value} RPC {host} reports chain id {reported}, "
+                f"expected {self.chain_id}",
+            )
+        if self.tokens:
+            probe = hex(await self._latest_block_on(url) + _PROBE_BLOCKS_PAST_HEAD)
+            try:
+                answer = await self._rpc(
+                    url,
+                    "eth_getLogs",
+                    [{
+                        "fromBlock": probe,
+                        "toBlock": probe,
+                        "address": [token.address for token in self.tokens.values()],
+                        "topics": [TRANSFER_TOPIC],
+                    }],
+                )
+            except NodeBehindError:
+                pass  # refuses ranges past its head, as it must
+            except TransientRpcError:
+                raise  # rate limited or down: decide on a later call
+            except RpcError:
+                pass  # any other refusal also means it does not answer partially
+            else:
+                # A list (even empty) is an answer for blocks it does not have.
+                # Anything else is rejected by the log checks of every scan.
+                if isinstance(answer, list):
+                    self._reject_endpoint(
+                        url,
+                        f"{self.network.value} RPC {host} answered eth_getLogs for block "
+                        f"{int(probe, 16)}, past its head, with {len(answer)} logs instead "
+                        "of an error; a lagging backend there would silently drop transfers",
+                    )
+        self._verified_endpoints.add(url)
+
+    def _reject_endpoint(self, url: str, reason: str) -> NoReturn:
+        message = f"{reason}; not using this endpoint"
+        self._unusable_endpoints[url] = message
+        logging.error("%s", message)
+        raise EndpointMisconfiguredError(message)
 
     async def _latest_block_on(self, url: str) -> int:
         return int(await self._rpc(url, "eth_blockNumber", []), 16)
 
     async def latest_block(self) -> int:
-        return await self.endpoints.call(self._latest_block_on)
+        return await self._call(self._latest_block_on)
 
     async def scan(
         self, network: Network, after_block: int | None
@@ -133,7 +220,7 @@ class EvmRpcGateway:
         async def scan_on(url: str) -> list[BlockchainTransaction]:
             return await self._scan_on(url, after_block)
 
-        return await self.endpoints.call(scan_on)
+        return await self._call(scan_on)
 
     async def _scan_on(
         self, url: str, after_block: int | None
@@ -146,17 +233,25 @@ class EvmRpcGateway:
         if start > end:
             self.last_scanned_block = after_block
             return []
-        try:
-            return await self._scan_range(url, after_block, start, end, latest)
-        except NodeBehindError as exc:
-            # A backend a few blocks behind catches up; one that cannot serve
-            # blocks this far below its own head has pruned them.
-            if latest - start > self.history_unavailable_after_blocks:
-                raise HistoryUnavailableError(
-                    f"{self.network.value} RPC {endpoint_label(url)} cannot serve block "
-                    f"{start}, {latest - start} blocks behind head {latest}: {exc}"
-                ) from exc
-            raise
+        return await self._scan_range(url, after_block, start, end, latest)
+
+    def _raise_missing_block(self, url: str, block_number: int, latest: int) -> NoReturn:
+        # The same endpoint just reported a head past this block, so a null
+        # here is a lagging or pruned backend, not the end of the chain.
+        # Returning [] would freeze the cursor silently. Only a missing block
+        # means pruned history: a lagging eth_getLogs during a normal catch-up
+        # stays NodeBehindError however far behind the cursor is.
+        host = endpoint_label(url)
+        behind = latest - block_number
+        if behind > self.history_unavailable_after_blocks:
+            raise HistoryUnavailableError(
+                f"{self.network.value} RPC {host} cannot serve block {block_number}, "
+                f"{behind} blocks behind head {latest}: it returned no block"
+            )
+        raise NodeBehindError(
+            f"{self.network.value} RPC {host} returned no block {block_number} "
+            f"although it reported head {latest}"
+        )
 
     async def _scan_range(
         self,
@@ -174,13 +269,7 @@ class EvmRpcGateway:
             block = await self._rpc(url, "eth_getBlockByNumber", [hex(block_number), True])
             if block is None:
                 if block_number == start:
-                    # The same endpoint just reported a head past this block,
-                    # so a null here is a lagging or pruned backend, not the end
-                    # of the chain. Returning [] would freeze the cursor silently.
-                    raise NodeBehindError(
-                        f"{self.network.value} RPC {endpoint_label(url)} returned no "
-                        f"block {block_number} although it reported head {latest}"
-                    )
+                    self._raise_missing_block(url, block_number, latest)
                 break
             blocks[block_number] = block
             observed_at = datetime.fromtimestamp(int(block["timestamp"], 16), UTC)
@@ -301,7 +390,7 @@ class EvmRpcGateway:
             # A lagging backend can report a head below the transaction block.
             return max(0, latest - int(transaction["blockNumber"], 16) + 1)
 
-        return await self.endpoints.call(confirmations_on)
+        return await self._call(confirmations_on)
 
     async def estimate_fee(
         self, network: Network, currency: str, amount: Decimal
@@ -311,7 +400,7 @@ class EvmRpcGateway:
         async def gas_price_on(url: str) -> int:
             return int(await self._rpc(url, "eth_gasPrice", []), 16)
 
-        gas_price = await self.endpoints.call(gas_price_on)
+        gas_price = await self._call(gas_price_on)
         gas = 65_000 if currency.upper() in self.tokens else 21_000
         return Decimal(gas_price * gas) / Decimal(10**18)
 
@@ -332,7 +421,7 @@ class EvmRpcGateway:
                 )
             return dict(receipt)
 
-        receipt = await self.endpoints.call(receipt_on)
+        receipt = await self._call(receipt_on)
         return int(receipt.get("status", "0x0"), 16) == 1
 
     def _transaction(

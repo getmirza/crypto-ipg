@@ -13,8 +13,10 @@ from app.domain.payment import BlockchainTransaction, Network
 from app.infrastructure.evm_rpc import TRANSFER_TOPIC, EvmRpcGateway, TokenContract
 from app.infrastructure.rpc_errors import (
     CursorStaleError,
+    EndpointMisconfiguredError,
     HistoryUnavailableError,
     NodeBehindError,
+    RpcResponseError,
     TransientRpcError,
 )
 
@@ -600,3 +602,181 @@ async def test_rpc_log_limit_is_transient() -> None:
 
     with pytest.raises(TransientRpcError, match="limit exceeded"):
         await gateway.latest_block()
+
+
+async def test_lagging_logs_during_a_long_catch_up_stay_node_behind() -> None:
+    # Polygon back after ~1 h down: the cursor is 2000 blocks behind and the
+    # blocks are served. A lagging eth_getLogs backend is not pruned history.
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "eth_blockNumber":
+            return _result(hex(3_000))
+        if payload["method"] == "eth_getBlockByNumber":
+            return _result(_block(int(payload["params"][0], 16)))
+        return _error(-32000, "invalid block range params")
+
+    gateway = _gateway(handler, max_blocks_per_scan=5)
+
+    with pytest.raises(NodeBehindError) as raised:
+        await gateway.scan(Network.POLYGON, after_block=999)
+
+    assert not isinstance(raised.value, HistoryUnavailableError)
+    assert gateway.last_scanned_block is None
+
+
+async def test_unclassified_rpc_error_fails_over_and_is_raised_when_all_fail() -> None:
+    def failing(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "flaky.example":
+            return _error(-32603, "internal error")
+        return _result(hex(500))
+
+    gateway = _gateway(
+        failing, tokens={}, urls=["https://flaky.example", "https://good.example"]
+    )
+
+    assert await gateway.latest_block() == 500
+    assert gateway.last_rpc_endpoint == "good.example"
+
+    def always_failing(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "flaky.example":
+            return _error(-32603, "internal error")
+        return httpx.Response(429, text="slow down")
+
+    gateway = _gateway(
+        always_failing, tokens={}, urls=["https://flaky.example", "https://busy.example"]
+    )
+
+    # The unclassified error wins over the rate limit so it is not hidden.
+    with pytest.raises(RpcResponseError, match="all 2 endpoints failed") as raised:
+        await gateway.latest_block()
+    assert isinstance(raised.value, RuntimeError)
+    assert not isinstance(raised.value, TransientRpcError)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Temporary internal error. Please retry",
+        "Request timeout on the free plan, please upgrade to paid plan",
+    ],
+)
+async def test_provider_retry_messages_are_transient(message: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _error(-32603, message)
+
+    gateway = _gateway(handler, tokens={})
+
+    with pytest.raises(TransientRpcError):
+        await gateway.latest_block()
+
+
+def _verifying_chain(
+    *, chain_ids: dict[str, int], clamping: set[str], calls: list[tuple[str, str]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Healthy chain at head 120; some hosts serve another chain or clamp log ranges."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        payload = json.loads(request.content)
+        method = payload["method"]
+        calls.append((host, method))
+        if method == "eth_chainId":
+            return _result(hex(chain_ids.get(host, 137)))
+        if method == "eth_blockNumber":
+            return _result(hex(120))
+        if method == "eth_getBlockByNumber":
+            return _result(_block(int(payload["params"][0], 16)))
+        query = payload["params"][0]
+        if int(query["toBlock"], 16) > 120:
+            if host in clamping:
+                return _result([])  # answers past its head instead of refusing
+            return _error(-32000, "invalid block range params")
+        return _result([])
+
+    return handler
+
+
+async def test_endpoint_on_another_chain_is_never_used(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    gateway = _gateway(
+        _verifying_chain(
+            chain_ids={"testnet.example": 80002}, clamping=set(), calls=calls
+        ),
+        urls=["https://testnet.example", "https://mainnet.example"],
+        chain_id=137,
+        max_blocks_per_scan=3,
+        failover_cooldown_seconds=0,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        await gateway.scan(Network.POLYGON, after_block=99)
+        await gateway.scan(Network.POLYGON, after_block=102)
+
+    assert gateway.last_scanned_block == 105
+    assert gateway.last_rpc_endpoint == "mainnet.example"
+    # Checked once, then skipped without another call.
+    assert [method for host, method in calls if host == "testnet.example"] == ["eth_chainId"]
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "chain id 80002, expected 137" in errors[0]
+
+
+async def test_endpoint_answering_logs_past_its_head_is_never_used() -> None:
+    calls: list[tuple[str, str]] = []
+    handler = _verifying_chain(chain_ids={}, clamping={"clamping.example"}, calls=calls)
+
+    only_clamping = _gateway(handler, urls="https://clamping.example", chain_id=137)
+    with pytest.raises(EndpointMisconfiguredError, match="past its head"):
+        await only_clamping.scan(Network.POLYGON, after_block=99)
+    assert only_clamping.last_scanned_block is None
+
+    calls.clear()
+    with_fallback = _gateway(
+        handler,
+        urls=["https://clamping.example", "https://strict.example"],
+        chain_id=137,
+        max_blocks_per_scan=3,
+    )
+    await with_fallback.scan(Network.POLYGON, after_block=99)
+
+    assert with_fallback.last_scanned_block == 102
+    scan_hosts = {host for host, method in calls if method == "eth_getBlockByNumber"}
+    assert scan_hosts == {"strict.example"}
+
+
+async def test_strict_endpoint_is_verified_once_and_then_scanned() -> None:
+    calls: list[tuple[str, str]] = []
+    gateway = _gateway(
+        _verifying_chain(chain_ids={}, clamping=set(), calls=calls),
+        chain_id=137,
+        max_blocks_per_scan=3,
+    )
+
+    await gateway.scan(Network.POLYGON, after_block=99)
+    await gateway.scan(Network.POLYGON, after_block=102)
+
+    assert gateway.last_scanned_block == 105
+    assert [method for _, method in calls].count("eth_chainId") == 1
+    probes = [method for _, method in calls].count("eth_getLogs")
+    assert probes == 3  # one probe past the head, then one query per scan
+
+
+async def test_rate_limited_verification_is_retried_later() -> None:
+    limited = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "eth_chainId":
+            if limited:
+                return httpx.Response(429, text="slow down")
+            return _result(hex(137))
+        return _result(hex(500))
+
+    gateway = _gateway(handler, tokens={}, chain_id=137)
+
+    with pytest.raises(TransientRpcError):
+        await gateway.latest_block()
+    limited = False
+    assert await gateway.latest_block() == 500

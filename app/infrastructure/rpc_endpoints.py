@@ -6,13 +6,20 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TypeVar
 
 from app.infrastructure.rpc_errors import (
+    EndpointMisconfiguredError,
     HistoryUnavailableError,
     RpcError,
-    TransientRpcError,
+    RpcResponseError,
     endpoint_label,
 )
 
 T = TypeVar("T")
+
+_SEVERE_ERRORS: tuple[type[RpcError], ...] = (
+    HistoryUnavailableError,
+    EndpointMisconfiguredError,
+    RpcResponseError,
+)
 
 
 def parse_rpc_urls(value: str | Sequence[str]) -> tuple[str, ...]:
@@ -29,9 +36,11 @@ class RpcEndpointPool:
     Ordered RPC endpoints for one network.
 
     Every operation runs against a single endpoint so the answers it combines
-    (head, blocks, logs) come from one provider. When it fails with a transient
-    or history error the next endpoint is tried, and the failed one is skipped
-    for ``cooldown_seconds`` so the primary is preferred again afterwards.
+    (head, blocks, logs) come from one provider. When it fails with any RPC
+    error (transient, history, unclassified or misconfigured) the next endpoint
+    is tried, and the failed one is skipped for ``cooldown_seconds`` so the
+    primary is preferred again afterwards. Non-RPC exceptions (bugs, bad data)
+    are not retried elsewhere.
     """
 
     def __init__(
@@ -64,7 +73,7 @@ class RpcEndpointPool:
         for index, url in enumerate(candidates):
             try:
                 result = await operation(url)
-            except (TransientRpcError, HistoryUnavailableError) as exc:
+            except RpcError as exc:
                 self._failed_until[url] = self._clock() + self.cooldown_seconds
                 failures.append((url, exc))
                 if index + 1 < len(candidates):
@@ -83,13 +92,15 @@ class RpcEndpointPool:
         raise self._combined_error(failures)
 
     def _combined_error(self, failures: list[tuple[str, RpcError]]) -> RpcError:
-        # A pruned endpoint must stay visible even if a fallback was only
-        # rate limited, so history errors win over transient ones.
+        # A pruned, misconfigured or failing endpoint must stay visible even if
+        # a fallback was only rate limited, so those errors win over transient
+        # ones, in this order.
         url, chosen = next(
             (
                 (url, exc)
+                for severe in _SEVERE_ERRORS
                 for url, exc in failures
-                if isinstance(exc, HistoryUnavailableError)
+                if isinstance(exc, severe)
             ),
             failures[-1],
         )

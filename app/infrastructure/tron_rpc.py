@@ -17,6 +17,7 @@ from app.infrastructure.rpc_endpoints import RpcEndpointPool, parse_rpc_urls
 from app.infrastructure.rpc_errors import (
     HistoryUnavailableError,
     NodeBehindError,
+    RpcResponseError,
     TransientRpcError,
     endpoint_label,
     is_history_unavailable_message,
@@ -114,7 +115,7 @@ class TronRpcGateway:
             # in its message.
             if is_transient_http_status(status_code):
                 raise TransientRpcError(message) from None
-            raise RuntimeError(message) from None
+            raise RpcResponseError(message) from None
         except httpx.RequestError as exc:
             raise TransientRpcError(
                 f"TRON RPC request failed ({host}, {path}): {type(exc).__name__}: {exc}"
@@ -132,7 +133,7 @@ class TronRpcGateway:
                 raise HistoryUnavailableError(message)
             if is_transient_rpc_message(str(error)):
                 raise TransientRpcError(message)
-            raise RuntimeError(message)
+            raise RpcResponseError(message)
         return body
 
     async def _latest_block_on(self, url: str) -> int:

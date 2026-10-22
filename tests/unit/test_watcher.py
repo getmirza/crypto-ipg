@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -424,6 +425,47 @@ async def test_failed_transaction_and_late_payment_do_not_wedge_the_cursor(
     }
     assert levels["tx-late"] == logging.ERROR
     assert levels["tx-reverted"] == logging.WARNING
+
+
+async def test_gas_top_up_to_a_paid_address_is_a_warning_but_double_payment_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = StaticProvider(Network.TRON, confirmations=1)
+    service, events = _service(provider)
+    paid = await _create_payment(service, Network.TRON, "7")
+    payment = _transfer(Network.TRON, paid.wallet_address, "7", "tx-paid")
+    await service.observe_transaction(payment)
+    stored = await service.repository.get(paid.id)
+    assert stored is not None and stored.status is PaymentStatus.PAID
+    gas = replace(
+        _transfer(Network.TRON, paid.wallet_address, "30", "tx-gas"), currency="TRX", id=uuid4()
+    )
+    double = _transfer(Network.TRON, paid.wallet_address, "7", "tx-double")
+
+    async def scan(after_block: int | None) -> list[BlockchainTransaction]:
+        provider.last_scanned_block = 300
+        return [gas, double]
+
+    provider.scan_transactions = scan  # type: ignore[method-assign]
+    cursors = _FakeCursorRepository()
+    watcher = TransactionWatcher(service, provider, cursors)
+
+    with caplog.at_level(logging.WARNING):
+        await watcher.scan_once()
+
+    assert cursors.cursors[Network.TRON] == 300
+    reasons = {
+        e.payload["tx_hash"]: e.payload["reason"]
+        for e in events.items
+        if e.event_type == "payment.transfer_rejected"
+    }
+    assert reasons == {"tx-gas": "payment_not_waiting", "tx-double": "payment_not_waiting"}
+    levels = {
+        r.getMessage().split()[3]: r.levelno
+        for r in caplog.records
+        if r.getMessage().startswith("Rejected ")
+    }
+    assert levels == {"tx-gas": logging.WARNING, "tx-double": logging.ERROR}
 
 
 async def test_scan_audit_record_is_emitted_on_failure(

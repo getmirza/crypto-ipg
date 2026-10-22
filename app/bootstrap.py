@@ -43,6 +43,7 @@ def build_app() -> object:
     ethereum_gateway = EvmRpcGateway(
         network=Network.ETHEREUM,
         rpc_url=settings.ethereum_rpc_urls,
+        chain_id=1,
         native_currency="ETH",
         head_safety_blocks=settings.watcher_head_safety_blocks,
         max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
@@ -60,6 +61,7 @@ def build_app() -> object:
     bsc_gateway = EvmRpcGateway(
         network=Network.BSC,
         rpc_url=settings.bsc_rpc_urls,
+        chain_id=56,
         native_currency="BNB",
         head_safety_blocks=settings.watcher_head_safety_blocks,
         max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
@@ -74,6 +76,7 @@ def build_app() -> object:
     polygon_gateway = EvmRpcGateway(
         network=Network.POLYGON,
         rpc_url=settings.polygon_rpc_urls,
+        chain_id=137,
         native_currency="POL",
         head_safety_blocks=settings.watcher_head_safety_blocks,
         max_blocks_per_scan=settings.watcher_max_blocks_per_scan,

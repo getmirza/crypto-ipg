@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -307,7 +308,7 @@ class MongoPaymentRepository:
     ) -> PaymentIntent | None:
         document = await PaymentDocument.find_one({
             "network": network.value,
-            "wallet_address": {"$regex": f"^{address}$", "$options": "i"},
+            "wallet_address": {"$regex": f"^{re.escape(address)}$", "$options": "i"},
             "status": PaymentStatus.WAITING_PAYMENT.value,
         })
         return self._to_domain(document)
@@ -318,7 +319,7 @@ class MongoPaymentRepository:
         # (network, wallet_address) is unique, so at most one intent matches.
         document = await PaymentDocument.find_one({
             "network": network.value,
-            "wallet_address": {"$regex": f"^{address}$", "$options": "i"},
+            "wallet_address": {"$regex": f"^{re.escape(address)}$", "$options": "i"},
         })
         return self._to_domain(document)
 

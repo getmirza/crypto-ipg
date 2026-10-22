@@ -1,6 +1,7 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
 from app.application.payments import (
@@ -223,3 +224,121 @@ async def test_lower_confirmation_reading_is_ignored_without_an_event(
     assert payment.transaction is not None
     assert payment.transaction.confirmations == 9
     assert len(events.items) == before
+
+
+async def test_second_deposit_in_a_batch_transaction_is_recorded_not_dropped(
+    service: PaymentService,
+    repository: InMemoryPaymentRepository,
+    events: InMemoryEventPublisher,
+) -> None:
+    # One exchange withdrawal transaction paying two of our deposit addresses.
+    first = await _waiting_payment(service)
+    second = await _waiting_payment(service, amount="5")
+    to_first = _transfer(first.wallet_address, "10", tx_hash="tx-batch")
+    to_second = _transfer(second.wallet_address, "5", tx_hash="tx-batch")
+
+    await service.observe_transaction(to_first)
+    with pytest.raises(TransferRejected) as raised:
+        await service.observe_transaction(to_second)
+
+    assert raised.value.reason == "shared_transaction"
+    assert str(first.id) in raised.value.detail
+    assert repository.items[first.id].status is PaymentStatus.CONFIRMING
+    assert repository.items[second.id].status is PaymentStatus.WAITING_PAYMENT
+    rejected = [e for e in events.items if e.event_type == "payment.transfer_rejected"]
+    assert [(e.aggregate_id, e.payload["reason"]) for e in rejected] == [
+        (second.id, "shared_transaction")
+    ]
+    # A rescan of the matched transfer is still a plain duplicate.
+    before = len(events.items)
+    assert (await service.observe_transaction(to_first)).id == first.id
+    assert len(events.items) == before
+
+
+async def test_other_transfers_in_a_matched_transaction_are_not_counted_as_ours(
+    service: PaymentService,
+) -> None:
+    paid = await _waiting_payment(service)
+    await service.observe_transaction(_transfer(paid.wallet_address, "10", tx_hash="tx-b"))
+
+    with pytest.raises(PaymentNotFound):
+        await service.observe_transaction(_transfer("someone-else", "3", tx_hash="tx-b"))
+
+
+async def test_two_transfers_of_one_transaction_are_recorded_separately(
+    service: PaymentService, events: InMemoryEventPublisher
+) -> None:
+    created = await _waiting_payment(service)
+    # The gateways derive the id from (network, tx_hash, currency) only.
+    shared_id = uuid5(NAMESPACE_URL, "TRON:tx-split:USDT")
+    parts = [
+        BlockchainTransaction(
+            id=shared_id,
+            tx_hash="tx-split",
+            network=Network.TRON,
+            from_address="sender",
+            to_address=created.wallet_address,
+            amount=Decimal(amount),
+            currency="USDT",
+            confirmations=0,
+            block_number=7,
+            observed_at=datetime.now(UTC),
+        )
+        for amount in ("4", "5")
+    ]
+
+    for part in parts:
+        with pytest.raises(TransferRejected, match="underpaid"):
+            await service.observe_transaction(part)
+
+    rejected = [e for e in events.items if e.event_type == "payment.transfer_rejected"]
+    assert sorted(e.payload["amount"] for e in rejected) == ["4", "5"]
+
+
+async def test_lower_confirmation_reading_escalates_when_it_persists(
+    repository: InMemoryPaymentRepository,
+    events: InMemoryEventPublisher,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=UTC)
+    service = PaymentService(
+        repository=repository,
+        providers={Network.TRON: StaticProvider(Network.TRON, confirmations=20)},
+        events=events,
+        payment_base_url="https://gateway.example/pay",
+        confirmation_regression_alert=timedelta(minutes=10),
+        clock=lambda: now,
+    )
+    created = await _waiting_payment(service)
+    detected = _transfer(created.wallet_address, "10", tx_hash="tx-gone")
+    object.__setattr__(detected, "confirmations", 9)
+    await service.observe_transaction(detected)
+
+    def errors() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+
+    with caplog.at_level(logging.INFO):
+        await service.update_confirmations(Network.TRON, "tx-gone", 0)
+        now += timedelta(minutes=9)
+        await service.update_confirmations(Network.TRON, "tx-gone", 0)
+        assert errors() == []
+
+        now += timedelta(minutes=1)
+        await service.update_confirmations(Network.TRON, "tx-gone", 0)
+        assert len(errors()) == 1
+        assert "tx-gone" in errors()[0] and "dropped or reorged out" in errors()[0]
+
+        now += timedelta(minutes=5)  # repeated at most once per period
+        await service.update_confirmations(Network.TRON, "tx-gone", 0)
+        assert len(errors()) == 1
+
+        # A normal reading clears it; a new lower reading starts over.
+        await service.update_confirmations(Network.TRON, "tx-gone", 10)
+        now += timedelta(minutes=1)
+        await service.update_confirmations(Network.TRON, "tx-gone", 2)
+        assert len(errors()) == 1
+
+    payment = repository.items[created.id]
+    assert payment.status is PaymentStatus.CONFIRMING
+    assert payment.transaction is not None
+    assert payment.transaction.confirmations == 10

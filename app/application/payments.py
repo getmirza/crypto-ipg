@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -53,6 +53,21 @@ class TransferRejected(ValueError):
         self.transaction = transaction
 
 
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _is_recorded_transfer(payment: PaymentIntent, transaction: BlockchainTransaction) -> bool:
+    """True when ``transaction`` is the transfer already stored on ``payment``."""
+    stored = payment.transaction
+    return (
+        stored is not None
+        and stored.to_address.lower() == transaction.to_address.lower()
+        and stored.currency.upper() == transaction.currency.upper()
+        and stored.amount == transaction.amount
+    )
+
+
 def _mismatch_reason(payment: PaymentIntent, transaction: BlockchainTransaction) -> str:
     if transaction.network is not payment.network:
         return "network_mismatch"
@@ -91,12 +106,19 @@ class PaymentService:
         events: EventPublisher,
         payment_base_url: str,
         lifetime: timedelta = timedelta(minutes=30),
+        confirmation_regression_alert: timedelta = timedelta(minutes=10),
+        clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         self.repository = repository
         self.providers = providers
         self.events = events
         self.payment_base_url = payment_base_url.rstrip("/")
         self.lifetime = lifetime
+        self.confirmation_regression_alert = confirmation_regression_alert
+        self._clock = clock
+        # (network, tx_hash) -> when lower readings started / were last alerted.
+        self._lower_reading_since: dict[tuple[Network, str], datetime] = {}
+        self._lower_reading_alerted_at: dict[tuple[Network, str], datetime] = {}
 
     async def create(self, command: CreatePaymentCommand) -> PaymentIntent:
         if command.currency.upper() not in self.SUPPORTED_ASSETS.get(
@@ -158,13 +180,24 @@ class PaymentService:
         duplicate = await self.repository.find_by_transaction(
             transaction.network, transaction.tx_hash
         )
-        if duplicate is not None:
-            return duplicate
+        if duplicate is not None and _is_recorded_transfer(duplicate, transaction):
+            return duplicate  # a rescan of a transfer already matched
+        # Other transfers in an already matched transaction (an exchange batch
+        # paying several addresses) are looked up like any other transfer.
         payment = await self.repository.find_by_target(
             transaction.network, transaction.to_address
         )
         if payment is None:
             raise PaymentNotFound("no payment for transaction target")
+        if duplicate is not None and duplicate.id != payment.id:
+            # Only one payment can hold a (network, tx_hash), so this transfer
+            # cannot be credited automatically; record it instead of dropping it.
+            await self._reject_transfer(
+                payment,
+                transaction,
+                reason="shared_transaction",
+                detail=f"transaction already credited to payment {duplicate.id}",
+            )
         waiting = payment.status is PaymentStatus.WAITING_PAYMENT
         if not waiting:
             # Late or second payment to a known deposit address: matching is
@@ -219,20 +252,16 @@ class PaymentService:
         if payment is None:
             raise PaymentNotFound(tx_hash)
         provider = self.providers[network]
+        key = (network, tx_hash)
         if (
             payment.status is PaymentStatus.CONFIRMING
             and payment.transaction is not None
             and confirmations < payment.transaction.confirmations
         ):
-            logging.info(
-                "Ignoring lower %s confirmation reading for %s: %s < %s "
-                "(RPC backends disagree on the head)",
-                network.value,
-                tx_hash,
-                confirmations,
-                payment.transaction.confirmations,
-            )
+            self._note_lower_reading(payment, key, confirmations)
             return payment
+        self._lower_reading_since.pop(key, None)
+        self._lower_reading_alerted_at.pop(key, None)
         became_paid = payment.update_confirmations(
             confirmations,
             required_confirmations=provider.required_confirmations,
@@ -255,6 +284,48 @@ class PaymentService:
         if became_paid:
             await self._publish_paid(payment)
         return payment
+
+    def _note_lower_reading(
+        self, payment: PaymentIntent, key: tuple[Network, str], confirmations: int
+    ) -> None:
+        """
+        Ignore a lower confirmation reading, but not forever.
+
+        Load-balanced backends disagree on the head for a few seconds. A lower
+        reading (0 means the transaction was not found) that lasts longer than
+        ``confirmation_regression_alert`` means the transaction may have been
+        dropped or reorged out, and the payment would wait in CONFIRMING.
+        """
+        assert payment.transaction is not None
+        network, tx_hash = key
+        now = self._clock()
+        since = self._lower_reading_since.setdefault(key, now)
+        lasted = now - since
+        last_alert = self._lower_reading_alerted_at.get(key)
+        if lasted >= self.confirmation_regression_alert and (
+            last_alert is None or now - last_alert >= self.confirmation_regression_alert
+        ):
+            self._lower_reading_alerted_at[key] = now
+            logging.error(
+                "%s transaction %s for payment %s has read %s confirmations "
+                "(stored %s) for %ss; it may have been dropped or reorged out. "
+                "The payment stays CONFIRMING.",
+                network.value,
+                tx_hash,
+                payment.id,
+                confirmations,
+                payment.transaction.confirmations,
+                round(lasted.total_seconds()),
+            )
+            return
+        logging.info(
+            "Ignoring lower %s confirmation reading for %s: %s < %s "
+            "(RPC backends disagree on the head)",
+            network.value,
+            tx_hash,
+            confirmations,
+            payment.transaction.confirmations,
+        )
 
     async def expire(
         self,
@@ -302,10 +373,16 @@ class PaymentService:
         detail: str,
     ) -> NoReturn:
         """Record a transfer that cannot settle ``payment``, then raise."""
+        # Stable per transfer and payment, so a rescan does not duplicate it.
+        # transaction.id only covers (network, tx_hash, currency); the address
+        # and amount keep two transfers of one transaction apart.
+        event_key = (
+            f"transfer_rejected:{transaction.id}:{transaction.to_address.lower()}:"
+            f"{transaction.amount}:{payment.id}"
+        )
         await self.events.publish(
             ApplicationEvent(
-                # Stable per transfer and payment, so a rescan does not duplicate it.
-                id=uuid5(NAMESPACE_URL, f"transfer_rejected:{transaction.id}:{payment.id}"),
+                id=uuid5(NAMESPACE_URL, event_key),
                 aggregate_id=payment.id,
                 event_type="payment.transfer_rejected",
                 payload={
