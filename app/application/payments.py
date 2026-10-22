@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import cast
-from uuid import UUID, uuid4
+from typing import NoReturn
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from app.application.ports import (
     ApplicationEvent,
@@ -13,11 +14,55 @@ from app.application.ports import (
     EventPublisher,
     PaymentRepository,
 )
-from app.domain.payment import BlockchainTransaction, Network, PaymentIntent, PaymentStatus
+from app.domain.payment import (
+    BlockchainTransaction,
+    InvalidPaymentTransition,
+    Network,
+    PaymentIntent,
+    PaymentStatus,
+)
 
 
 class PaymentNotFound(LookupError):
     pass
+
+
+class TransferRejected(ValueError):
+    """
+    A transfer reached a payment address but cannot settle that payment.
+
+    The service has already recorded it as a ``payment.transfer_rejected``
+    outbox event, so the watcher can log it and keep scanning.
+    """
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        detail: str,
+        payment: PaymentIntent,
+        transaction: BlockchainTransaction,
+    ) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+        self.payment_id = payment.id
+        self.payment_status = payment.status
+        self.expected_amount = payment.amount
+        self.expected_currency = payment.currency
+        self.transaction = transaction
+
+
+def _mismatch_reason(payment: PaymentIntent, transaction: BlockchainTransaction) -> str:
+    if transaction.network is not payment.network:
+        return "network_mismatch"
+    if transaction.currency.upper() != payment.currency:
+        return "currency_mismatch"
+    if transaction.amount < payment.amount:
+        return "underpaid"
+    if transaction.amount > payment.amount:
+        return "overpaid"
+    return "mismatch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,17 +160,44 @@ class PaymentService:
         )
         if duplicate is not None:
             return duplicate
-        payment = await self.repository.find_waiting_by_target(
+        payment = await self.repository.find_by_target(
             transaction.network, transaction.to_address
         )
         if payment is None:
             raise PaymentNotFound("no payment for transaction target")
+        waiting = payment.status is PaymentStatus.WAITING_PAYMENT
+        if not waiting:
+            # Late or second payment to a known deposit address: matching is
+            # unchanged, but the funds must not go unnoticed.
+            await self._reject_transfer(
+                payment,
+                transaction,
+                reason="payment_not_waiting",
+                detail=f"payment is {payment.status.value}",
+            )
         provider = self.providers[transaction.network]
         if not await provider.validate_transaction(transaction):
-            raise ValueError("provider rejected transaction")
-        payment.detect_transaction(
-            transaction, required_confirmations=provider.required_confirmations
-        )
+            await self._reject_transfer(
+                payment,
+                transaction,
+                reason="transaction_failed",
+                detail="provider rejected transaction",
+            )
+        try:
+            payment.detect_transaction(
+                transaction, required_confirmations=provider.required_confirmations
+            )
+        except InvalidPaymentTransition as exc:
+            await self._reject_transfer(
+                payment, transaction, reason="payment_not_waiting", detail=str(exc)
+            )
+        except ValueError as exc:
+            await self._reject_transfer(
+                payment,
+                transaction,
+                reason=_mismatch_reason(payment, transaction),
+                detail=str(exc),
+            )
         await self.repository.save(payment)
         await self.events.publish(
             ApplicationEvent(
@@ -147,6 +219,20 @@ class PaymentService:
         if payment is None:
             raise PaymentNotFound(tx_hash)
         provider = self.providers[network]
+        if (
+            payment.status is PaymentStatus.CONFIRMING
+            and payment.transaction is not None
+            and confirmations < payment.transaction.confirmations
+        ):
+            logging.info(
+                "Ignoring lower %s confirmation reading for %s: %s < %s "
+                "(RPC backends disagree on the head)",
+                network.value,
+                tx_hash,
+                confirmations,
+                payment.transaction.confirmations,
+            )
+            return payment
         became_paid = payment.update_confirmations(
             confirmations,
             required_confirmations=provider.required_confirmations,
@@ -170,14 +256,27 @@ class PaymentService:
             await self._publish_paid(payment)
         return payment
 
-    async def expire(self, now: datetime | None = None) -> int:
-        # SQL workers use a repository-specific query; this method intentionally
-        # handles known in-memory items through a common optional iterator.
+    async def expire(
+        self,
+        now: datetime | None = None,
+        *,
+        network: Network | None = None,
+        scanned_through: datetime | None = None,
+        limit: int = 100,
+    ) -> int:
+        """
+        Expire unpaid intents whose ``expires_at`` has passed.
+
+        ``scanned_through`` is the timestamp of the newest block the watcher has
+        fully scanned on ``network``. Only intents that expired before it are
+        touched, so a payment mined in time but scanned late (RPC outage,
+        watcher lag) is still matched instead of hitting an expired intent.
+        """
         current = now or datetime.now(UTC)
-        all_payments = cast(
-            Callable[[], list[PaymentIntent]], getattr(self.repository, "all", lambda: [])
+        cutoff = current if scanned_through is None else min(current, scanned_through)
+        candidates = await self.repository.find_expirable(
+            cutoff, network=network, limit=limit
         )
-        candidates: list[PaymentIntent] = all_payments()
         expired = 0
         for payment in candidates:
             if payment.expire(current):
@@ -193,6 +292,43 @@ class PaymentService:
                 )
                 expired += 1
         return expired
+
+    async def _reject_transfer(
+        self,
+        payment: PaymentIntent,
+        transaction: BlockchainTransaction,
+        *,
+        reason: str,
+        detail: str,
+    ) -> NoReturn:
+        """Record a transfer that cannot settle ``payment``, then raise."""
+        await self.events.publish(
+            ApplicationEvent(
+                # Stable per transfer and payment, so a rescan does not duplicate it.
+                id=uuid5(NAMESPACE_URL, f"transfer_rejected:{transaction.id}:{payment.id}"),
+                aggregate_id=payment.id,
+                event_type="payment.transfer_rejected",
+                payload={
+                    "payment_id": str(payment.id),
+                    "payment_status": payment.status.value,
+                    "reason": reason,
+                    "detail": detail,
+                    "network": transaction.network.value,
+                    "tx_hash": transaction.tx_hash,
+                    "block_number": transaction.block_number,
+                    "from_address": transaction.from_address,
+                    "to_address": transaction.to_address,
+                    "amount": str(transaction.amount),
+                    "currency": transaction.currency,
+                    "expected_amount": str(payment.amount),
+                    "expected_currency": payment.currency,
+                },
+                occurred_at=transaction.observed_at,
+            )
+        )
+        raise TransferRejected(
+            reason=reason, detail=detail, payment=payment, transaction=transaction
+        )
 
     async def _publish_paid(self, payment: PaymentIntent) -> None:
         assert payment.transaction is not None

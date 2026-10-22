@@ -1,25 +1,70 @@
 import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import pytest
-from app.application.watcher import TransactionWatcher, WatcherWorker
-from app.domain.payment import Network
-from app.infrastructure.rpc_errors import CursorStaleError, TransientRpcError
+import sentry_sdk
+from app.application.payments import CreatePaymentCommand, PaymentService
+from app.application.ports import PaymentTarget
+from app.application.watcher import TransactionWatcher, WatcherState, WatcherWorker
+from app.domain.payment import BlockchainTransaction, Network, PaymentStatus
+from app.infrastructure.memory import (
+    InMemoryEventPublisher,
+    InMemoryPaymentRepository,
+    StaticProvider,
+)
+from app.infrastructure.rpc_errors import (
+    CursorStaleError,
+    HistoryUnavailableError,
+    NodeBehindError,
+    TransientRpcError,
+)
+from sentry_sdk.transport import Transport
 
 
 class _Provider:
     def __init__(self, network: Network) -> None:
         self.network = network
+        self.required_confirmations = 20
         self.last_scanned_block: int | None = None
+        self.last_scanned_block_time: datetime | None = None
+        self.last_head_block: int | None = None
+        self.last_rpc_endpoint: str | None = "rpc.example"
         self.latest = 1_000
+        self.error: Exception | None = None
+        self.transactions: list[BlockchainTransaction] = []
+        self.scan_to: int | None = None
+        self.block_time: datetime | None = None
 
     async def latest_block(self) -> int:
         return self.latest
 
+    async def create_payment_target(self, payment_id: UUID) -> PaymentTarget:
+        return PaymentTarget(f"T{payment_id.hex}", self.network)
+
+    async def scan_transactions(self, after_block: int | None) -> list[BlockchainTransaction]:
+        self.last_head_block = self.latest
+        if self.error is not None:
+            raise self.error
+        self.last_scanned_block = self.scan_to if self.scan_to is not None else after_block
+        self.last_scanned_block_time = self.block_time or datetime.now(UTC)
+        return list(self.transactions)
+
+    async def validate_transaction(self, transaction: BlockchainTransaction) -> bool:
+        return transaction.network is self.network
+
+    async def get_transaction_status(self, tx_hash: str) -> int:
+        return 0
+
 
 class _BlockedWatcher:
-    provider = _Provider(Network.ETHEREUM)
+    def __init__(self) -> None:
+        self.provider = _Provider(Network.ETHEREUM)
+        self.state = WatcherState(Network.ETHEREUM)
 
     async def scan_once(self) -> int:
         await asyncio.Event().wait()
@@ -27,9 +72,9 @@ class _BlockedWatcher:
 
 
 class _ObservableWatcher:
-    provider = _Provider(Network.BSC)
-
     def __init__(self) -> None:
+        self.provider = _Provider(Network.BSC)
+        self.state = WatcherState(Network.BSC)
         self.scanned = asyncio.Event()
 
     async def scan_once(self) -> int:
@@ -40,12 +85,14 @@ class _ObservableWatcher:
 class _FakeCursorRepository:
     def __init__(self) -> None:
         self.cursors: dict[Network, int | None] = {}
+        self.saves: list[tuple[Network, int]] = []
         self.resets: list[tuple[Network, int | None]] = []
 
     async def get(self, network: Network) -> int | None:
         return self.cursors.get(network)
 
     async def save(self, network: Network, block_number: int) -> None:
+        self.saves.append((network, block_number))
         current = self.cursors.get(network)
         if current is None or block_number > current:
             self.cursors[network] = block_number
@@ -61,6 +108,7 @@ class _FakeCursorRepository:
 class _FailingWatcher:
     def __init__(self, network: Network, error: Exception) -> None:
         self.provider = _Provider(network)
+        self.state = WatcherState(network)
         self.error = error
         self.calls = 0
         self.cursor_repository = _FakeCursorRepository()
@@ -69,10 +117,61 @@ class _FailingWatcher:
         self.calls += 1
         raise self.error
 
-    async def reset_cursor_near_tip(self, *, safety_blocks: int) -> int:
-        reset_to = max(0, self.provider.latest - safety_blocks)
-        await self.cursor_repository.reset(self.provider.network, reset_to)
-        return reset_to
+
+def _cancel_after(sleeps: list[float], count: int) -> Any:
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= count:
+            raise asyncio.CancelledError
+
+    return fake_sleep
+
+
+async def _run_until_cancelled(worker: WatcherWorker) -> None:
+    task = asyncio.create_task(worker.run())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def _service(provider: Any) -> tuple[PaymentService, InMemoryEventPublisher]:
+    events = InMemoryEventPublisher()
+    service = PaymentService(
+        repository=InMemoryPaymentRepository(),
+        providers={provider.network: provider},
+        events=events,
+        payment_base_url="https://gateway.example/pay",
+    )
+    return service, events
+
+
+async def _create_payment(service: PaymentService, network: Network, amount: str) -> Any:
+    return await service.create(
+        CreatePaymentCommand(
+            merchant_id=uuid4(),
+            idempotency_key=str(uuid4()),
+            amount=Decimal(amount),
+            currency="USDT",
+            network=network,
+            callback_url="https://merchant.example/callback",
+        )
+    )
+
+
+def _transfer(
+    network: Network, to_address: str, amount: str, tx_hash: str
+) -> BlockchainTransaction:
+    return BlockchainTransaction(
+        id=uuid4(),
+        tx_hash=tx_hash,
+        network=network,
+        from_address="sender",
+        to_address=to_address,
+        amount=Decimal(amount),
+        currency="USDT",
+        confirmations=1,
+        block_number=150,
+        observed_at=datetime.now(UTC),
+    )
 
 
 async def test_each_chain_runs_independently() -> None:
@@ -95,13 +194,7 @@ async def test_transient_rpc_uses_backoff_without_exception_log(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sleeps: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-        if len(sleeps) >= 2:
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 2))
     watcher = _FailingWatcher(
         Network.BSC, TransientRpcError("BSC RPC HTTP 403")
     )
@@ -114,9 +207,7 @@ async def test_transient_rpc_uses_backoff_without_exception_log(
     )
 
     with caplog.at_level(logging.WARNING):
-        task = asyncio.create_task(worker.run())
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        await _run_until_cancelled(worker)
 
     assert sleeps[:2] == [15, 30]
     assert any("Transient RPC failure" in message for message in caplog.messages)
@@ -125,36 +216,113 @@ async def test_transient_rpc_uses_backoff_without_exception_log(
     )
 
 
-async def test_cursor_stale_resets_near_tip(
+async def test_node_behind_keeps_cursor_and_backs_off(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sleeps: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
-    watcher = _FailingWatcher(
-        Network.ETHEREUM,
-        CursorStaleError("block range extends beyond current head"),
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 2))
+    provider = _Provider(Network.POLYGON)
+    provider.error = NodeBehindError(
+        "POLYGON RPC error from polygon-bor.publicnode.com (eth_getLogs): invalid "
+        "block range params [eth_getLogs 100..119, head 131, 3 attempts]"
     )
-    watcher.cursor_repository.cursors[Network.ETHEREUM] = 50
-    worker = WatcherWorker(  # type: ignore[list-item]
-        [watcher],
-        interval_seconds=5,
-        cursor_reorg_safety_blocks=32,
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.POLYGON] = 99
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
     )
+    worker = WatcherWorker([watcher], backoff_initial_seconds=15)
+
+    with caplog.at_level(logging.INFO):
+        await _run_until_cancelled(worker)
+
+    assert cursors.saves == []
+    assert cursors.resets == []
+    assert cursors.cursors[Network.POLYGON] == 99
+    assert sleeps == [15, 30]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("100..119, head 131" in message for message in warnings)
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+    assert watcher.state.consecutive_failures == 2
+    assert watcher.state.last_error_type == "NodeBehindError"
+
+
+async def test_history_unavailable_is_an_error_once_per_cooldown_and_never_skips(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 3))
+    provider = _Provider(Network.BSC)
+    provider.error = HistoryUnavailableError("BSC RPC cannot serve block 113776356")
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.BSC] = 113_776_355
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
+    )
+    worker = WatcherWorker([watcher], backoff_initial_seconds=15)
 
     with caplog.at_level(logging.WARNING):
-        task = asyncio.create_task(worker.run())
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        await _run_until_cancelled(worker)
 
-    assert watcher.cursor_repository.resets == [(Network.ETHEREUM, 968)]
-    assert watcher.cursor_repository.cursors[Network.ETHEREUM] == 968
-    assert any("Reset stale ETHEREUM cursor" in message for message in caplog.messages)
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "cannot serve BSC history at cursor 113776355" in errors[0]
+    assert cursors.saves == []
+    assert cursors.resets == []
+    assert sleeps == [15, 30, 60]
+
+
+async def test_cursor_stale_never_moves_the_cursor_forward(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 1))
+    provider = _Provider(Network.ETHEREUM)
+    provider.error = CursorStaleError("cursor ahead of head")
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.ETHEREUM] = 50
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
+    )
+    worker = WatcherWorker([watcher], interval_seconds=5, cursor_reorg_safety_blocks=32)
+
+    with caplog.at_level(logging.WARNING):
+        await _run_until_cancelled(worker)
+
+    assert cursors.resets == []
+    assert cursors.cursors[Network.ETHEREUM] == 50
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("forward from 50 to 968" in message for message in errors)
     assert sleeps == [5]
+
+
+async def test_cursor_ahead_of_tip_is_moved_back(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 1))
+    provider = _Provider(Network.ETHEREUM)
+    provider.error = CursorStaleError("cursor ahead of head")
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.ETHEREUM] = 999_999
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
+    )
+    worker = WatcherWorker([watcher], interval_seconds=5, cursor_reorg_safety_blocks=32)
+
+    with caplog.at_level(logging.WARNING):
+        await _run_until_cancelled(worker)
+
+    assert cursors.resets == [(Network.ETHEREUM, 968)]
+    assert any("Reset stale ETHEREUM cursor" in message for message in caplog.messages)
 
 
 async def test_reset_cursor_near_tip_uses_provider_latest() -> None:
@@ -172,3 +340,337 @@ async def test_reset_cursor_near_tip_uses_provider_latest() -> None:
 
     assert reset_to == 468
     assert cursor_repository.cursors[Network.POLYGON] == 468
+
+
+async def test_mismatched_transfer_is_recorded_and_scan_continues(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _Provider(Network.TRON)
+    service, events = _service(provider)
+    underpaid = await _create_payment(service, Network.TRON, "10")
+    exact = await _create_payment(service, Network.TRON, "5")
+    provider.transactions = [
+        _transfer(Network.TRON, underpaid.wallet_address, "9.5", "tx-short"),
+        _transfer(Network.TRON, exact.wallet_address, "5", "tx-good"),
+    ]
+    provider.scan_to = 150
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.TRON] = 130
+    watcher = TransactionWatcher(service, provider, cursors)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.INFO):
+        handled = await watcher.scan_once()
+
+    assert handled == 1
+    assert cursors.cursors[Network.TRON] == 150
+    confirming = await service.repository.get(exact.id)
+    assert confirming is not None
+    assert confirming.status is PaymentStatus.CONFIRMING
+    still_waiting = await service.repository.get(underpaid.id)
+    assert still_waiting is not None
+    assert still_waiting.status is PaymentStatus.WAITING_PAYMENT
+    rejected = [e for e in events.items if e.event_type == "payment.transfer_rejected"]
+    assert len(rejected) == 1
+    assert rejected[0].payload["reason"] == "underpaid"
+    assert rejected[0].payload["tx_hash"] == "tx-short"
+    assert rejected[0].payload["amount"] == "9.5"
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any("tx-short" in message and "underpaid" in message for message in errors)
+    audit = [m for m in caplog.messages if m.startswith("watcher.scan ")]
+    assert len(audit) == 1
+    assert "matched_count=1 rejected_count=1" in audit[0]
+
+
+async def test_failed_transaction_and_late_payment_do_not_wedge_the_cursor(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = StaticProvider(Network.TRON, confirmations=20)
+    service, events = _service(provider)
+    expired = await _create_payment(service, Network.TRON, "7")
+    expired.expire(expired.expires_at + timedelta(seconds=1))
+    await service.repository.save(expired)
+    rejected_by_chain = await _create_payment(service, Network.TRON, "3")
+
+    async def validate(transaction: BlockchainTransaction) -> bool:
+        return transaction.tx_hash != "tx-reverted"
+
+    provider.validate_transaction = validate  # type: ignore[method-assign]
+
+    async def scan(after_block: int | None) -> list[BlockchainTransaction]:
+        provider.last_scanned_block = 200
+        return [
+            _transfer(Network.TRON, expired.wallet_address, "7", "tx-late"),
+            _transfer(Network.TRON, rejected_by_chain.wallet_address, "3", "tx-reverted"),
+        ]
+
+    provider.scan_transactions = scan  # type: ignore[method-assign]
+    cursors = _FakeCursorRepository()
+    watcher = TransactionWatcher(service, provider, cursors)
+
+    with caplog.at_level(logging.WARNING):
+        await watcher.scan_once()
+
+    assert cursors.cursors[Network.TRON] == 200
+    reasons = {
+        e.payload["tx_hash"]: e.payload["reason"]
+        for e in events.items
+        if e.event_type == "payment.transfer_rejected"
+    }
+    assert reasons == {"tx-late": "payment_not_waiting", "tx-reverted": "transaction_failed"}
+    levels = {
+        r.getMessage().split()[3]: r.levelno
+        for r in caplog.records
+        if r.getMessage().startswith("Rejected ")
+    }
+    assert levels["tx-late"] == logging.ERROR
+    assert levels["tx-reverted"] == logging.WARNING
+
+
+async def test_scan_audit_record_is_emitted_on_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _Provider(Network.ETHEREUM)
+    provider.error = NodeBehindError("lagging")
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.ETHEREUM] = 41
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
+    )
+
+    with caplog.at_level(logging.INFO), pytest.raises(NodeBehindError):
+        await watcher.scan_once()
+
+    audit = [m for m in caplog.messages if m.startswith("watcher.scan ")]
+    assert len(audit) == 1
+    for field in (
+        "network=ETHEREUM",
+        "outcome=error",
+        "cursor_before=41",
+        "from_block=42",
+        "to_block=-",
+        "head=1000",
+        "matched_count=0",
+        "rpc=rpc.example",
+        "error_type=NodeBehindError",
+    ):
+        assert field in audit[0]
+    assert "duration_ms=" in audit[0]
+
+
+async def test_scan_audit_record_proves_the_scanned_range(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _Provider(Network.POLYGON)
+    provider.scan_to = 60
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.POLYGON] = 41
+    service, _ = _service(provider)
+    watcher = TransactionWatcher(service, provider, cursors)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.INFO):
+        await watcher.scan_once()
+
+    audit = [m for m in caplog.messages if m.startswith("watcher.scan ")]
+    assert len(audit) == 1
+    assert "outcome=ok cursor_before=41 from_block=42 to_block=60 blocks=19 head=1000" in (
+        audit[0]
+    )
+    assert watcher.state.cursor == 60
+    assert watcher.state.lag_blocks == 940
+
+
+async def test_stalled_cursor_is_an_error_with_lag_then_recovers(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=UTC)
+    provider = _Provider(Network.BSC)
+    provider.error = HistoryUnavailableError("pruned")
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.BSC] = 113_776_355
+    provider.latest = 129_153_165
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
+    )
+    watcher.state.started_at = now - timedelta(minutes=30)
+    worker = WatcherWorker(
+        [watcher], stall_alert_seconds=600, error_log_cooldown_seconds=300, clock=lambda: now
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 2))
+
+    with caplog.at_level(logging.WARNING):
+        await _run_until_cancelled(worker)
+
+    stall_errors = [m for m in caplog.messages if "is stalled" in m]
+    assert len(stall_errors) == 1
+    assert "lag 15376810 blocks" in stall_errors[0]
+    assert "2 consecutive failures" not in stall_errors[0]
+    status = worker.status()[0]
+    assert status["status"] == "stalled"
+    assert status["lag_blocks"] == 15_376_810
+    assert status["last_error_type"] == "HistoryUnavailableError"
+
+    caplog.clear()
+    provider.error = None
+    provider.scan_to = 113_776_375
+    provider.block_time = now - timedelta(seconds=5)
+    sleeps.clear()
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 1))
+    with caplog.at_level(logging.WARNING):
+        await _run_until_cancelled(worker)
+
+    assert any("recovered" in message for message in caplog.messages)
+    assert worker.status()[0]["status"] == "ok"
+
+
+async def test_confirmation_reading_from_a_lagging_backend_does_not_break_the_loop() -> None:
+    provider = _Provider(Network.TRON)
+    service, events = _service(provider)
+    payment = await _create_payment(service, Network.TRON, "4")
+    detected = _transfer(Network.TRON, payment.wallet_address, "4", "tx-confirming")
+    object.__setattr__(detected, "confirmations", 12)
+    await service.observe_transaction(detected)
+    readings = iter([5, 21])
+
+    async def status(tx_hash: str) -> int:
+        return next(readings)
+
+    provider.get_transaction_status = status  # type: ignore[method-assign]
+    watcher = TransactionWatcher(
+        service, provider, _FakeCursorRepository()  # type: ignore[arg-type]
+    )
+
+    await watcher.scan_once()
+    confirming = await service.repository.get(payment.id)
+    assert confirming is not None
+    assert confirming.status is PaymentStatus.CONFIRMING
+    assert confirming.transaction is not None
+    assert confirming.transaction.confirmations == 12
+
+    await watcher.scan_once()
+    paid = await service.repository.get(payment.id)
+    assert paid is not None
+    assert paid.status is PaymentStatus.PAID
+    assert len([e for e in events.items if e.event_type == "payment.paid"]) == 1
+
+
+async def test_expiry_waits_until_the_chain_was_scanned_past_expires_at() -> None:
+    provider = _Provider(Network.TRON)
+    service, events = _service(provider)
+    payment = await _create_payment(service, Network.TRON, "8")
+    wall_clock = payment.expires_at + timedelta(minutes=5)
+
+    # The watcher lags: a payment mined before expires_at may still be ahead
+    # of the cursor, so the intent must stay open.
+    lagging = await service.expire(
+        now=wall_clock,
+        network=Network.TRON,
+        scanned_through=payment.expires_at - timedelta(seconds=1),
+    )
+    assert lagging == 0
+    still_open = await service.repository.get(payment.id)
+    assert still_open is not None
+    assert still_open.status is PaymentStatus.WAITING_PAYMENT
+
+    caught_up = await service.expire(
+        now=wall_clock,
+        network=Network.TRON,
+        scanned_through=payment.expires_at + timedelta(seconds=1),
+    )
+    assert caught_up == 1
+    expired = await service.repository.get(payment.id)
+    assert expired is not None
+    assert expired.status is PaymentStatus.EXPIRED
+    assert [e.event_type for e in events.items].count("payment.expired") == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_watcher_expires_with_the_scanned_block_time_only_when_enabled(
+    enabled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    block_time = datetime(2026, 10, 22, 12, 0, tzinfo=UTC)
+    provider = _Provider(Network.TRON)
+    provider.scan_to = 10
+    provider.block_time = block_time
+    service = AsyncMock()
+    service.expire.return_value = 2
+    service.repository.list_confirming.return_value = []
+    watcher = TransactionWatcher(
+        service,
+        provider,  # type: ignore[arg-type]
+        _FakeCursorRepository(),
+        expire_payments=enabled,
+    )
+
+    with caplog.at_level(logging.INFO):
+        await watcher.scan_once()
+
+    if enabled:
+        service.expire.assert_awaited_once_with(
+            network=Network.TRON, scanned_through=block_time
+        )
+        assert any("expired_count=2" in message for message in caplog.messages)
+    else:
+        service.expire.assert_not_awaited()
+
+
+async def test_each_watcher_gets_its_own_sentry_scope() -> None:
+    captured: list[dict[str, Any]] = []
+
+    class _Discard(Transport):
+        def capture_envelope(self, envelope: Any) -> None:
+            del envelope
+
+    def keep(event: Any, hint: Any) -> None:
+        # Returning None drops the event after recording it.
+        captured.append(event)
+
+    barrier = asyncio.Barrier(2)
+
+    class _SentryWatcher:
+        def __init__(self, network: Network) -> None:
+            self.provider = _Provider(network)
+            self.state = WatcherState(network)
+
+        async def scan_once(self) -> int:
+            sentry_sdk.add_breadcrumb(category="rpc", message=f"call {self.provider.network}")
+            await barrier.wait()
+            sentry_sdk.capture_message(f"failure on {self.provider.network}")
+            await asyncio.Event().wait()
+            return 0
+
+    sentry_sdk.init(
+        dsn="https://public@sentry.invalid/1",
+        transport=_Discard,
+        default_integrations=False,
+        send_client_reports=False,
+        before_send=keep,
+    )
+    try:
+        worker = WatcherWorker(  # type: ignore[list-item]
+            [_SentryWatcher(Network.BSC), _SentryWatcher(Network.POLYGON)],
+            interval_seconds=60,
+        )
+        task = asyncio.create_task(worker.run())
+        for _ in range(100):
+            if len(captured) == 2:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+
+    assert len(captured) == 2
+    for event in captured:
+        network = event["tags"]["network"]
+        crumbs = [crumb["message"] for crumb in event["breadcrumbs"]["values"]]
+        assert crumbs == [f"call {network}"]
+        assert event["message"] == f"failure on {network}"
+        assert event["tags"]["scan_id"]

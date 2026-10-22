@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -40,6 +41,34 @@ class InMemoryPaymentRepository:
             ),
             None,
         )
+
+    async def find_by_target(
+        self, network: Network, address: str
+    ) -> PaymentIntent | None:
+        return next(
+            (
+                payment
+                for payment in self.items.values()
+                if payment.network is network
+                and payment.wallet_address.lower() == address.lower()
+            ),
+            None,
+        )
+
+    async def find_expirable(
+        self, before: datetime, *, network: Network | None = None, limit: int = 100
+    ) -> list[PaymentIntent]:
+        candidates = sorted(
+            (
+                payment
+                for payment in self.items.values()
+                if payment.status in {PaymentStatus.CREATED, PaymentStatus.WAITING_PAYMENT}
+                and payment.expires_at <= before
+                and (network is None or payment.network is network)
+            ),
+            key=lambda payment: payment.expires_at,
+        )
+        return candidates[:limit]
 
     async def find_by_transaction(
         self, network: Network, tx_hash: str
@@ -83,6 +112,9 @@ class StaticProvider:
         self.network = network
         self.required_confirmations = confirmations
         self.last_scanned_block: int | None = None
+        self.last_scanned_block_time: datetime | None = None
+        self.last_head_block: int | None = None
+        self.last_rpc_endpoint: str | None = None
 
     async def create_payment_target(self, payment_id: UUID) -> PaymentTarget:
         prefix = "T" if self.network is Network.TRON else "0x"

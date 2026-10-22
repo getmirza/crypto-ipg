@@ -16,6 +16,17 @@ def _optional_decimal(variable: str) -> Decimal | None:
     return Decimal(value) if value else None
 
 
+def _rpc_urls(network: str, default: str) -> tuple[str, ...]:
+    """
+    Ordered RPC endpoints for a network, primary first.
+
+    ``<NETWORK>_RPC_URLS`` takes a comma separated list. Without it the single
+    ``<NETWORK>_RPC_URL`` keeps working as before.
+    """
+    value = os.getenv(f"{network}_RPC_URLS") or os.getenv(f"{network}_RPC_URL") or default
+    return tuple(dict.fromkeys(value.replace(",", " ").split()))
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     # fastapi-mongo-base uses project_name as the MongoDB database name.
@@ -44,17 +55,15 @@ class Settings(config.Settings):
     vault_allow_file_fallback: bool = (
         os.getenv("VAULT_ALLOW_FILE_FALLBACK", "true").lower() == "true"
     )
-    ethereum_rpc_url: str = os.getenv(
-        "ETHEREUM_RPC_URL", "https://ethereum.publicnode.com"
+    ethereum_rpc_urls: tuple[str, ...] = _rpc_urls(
+        "ETHEREUM", "https://ethereum.publicnode.com"
     )
-    bsc_rpc_url: str = os.getenv(
-        "BSC_RPC_URL", "https://rpc-bsc.48.club"
+    bsc_rpc_urls: tuple[str, ...] = _rpc_urls("BSC", "https://rpc-bsc.48.club")
+    polygon_rpc_urls: tuple[str, ...] = _rpc_urls(
+        "POLYGON", "https://polygon-bor.publicnode.com"
     )
-    polygon_rpc_url: str = os.getenv(
-        "POLYGON_RPC_URL", "https://polygon-bor.publicnode.com"
-    )
-    tron_rpc_url: str = os.getenv(
-        "TRON_RPC_URL", "https://tron-rpc.publicnode.com"
+    tron_rpc_urls: tuple[str, ...] = _rpc_urls(
+        "TRON", "https://tron-rpc.publicnode.com"
     )
     tron_api_key: str | None = os.getenv("TRON_API_KEY")
     watcher_interval_seconds: float = float(os.getenv("WATCHER_INTERVAL_SECONDS", "5"))
@@ -76,6 +85,18 @@ class Settings(config.Settings):
     )
     watcher_head_safety_blocks: int = int(
         os.getenv("WATCHER_HEAD_SAFETY_BLOCKS", "12")
+    )
+    watcher_stall_alert_seconds: float = float(
+        os.getenv("WATCHER_STALL_ALERT_SECONDS", "600")
+    )
+    watcher_history_unavailable_blocks: int = int(
+        os.getenv("WATCHER_HISTORY_UNAVAILABLE_BLOCKS", "1000")
+    )
+    watcher_rpc_failover_cooldown_seconds: float = float(
+        os.getenv("WATCHER_RPC_FAILOVER_COOLDOWN_SECONDS", "60")
+    )
+    payment_expiry_enabled: bool = (
+        os.getenv("PAYMENT_EXPIRY_ENABLED", "false").lower() == "true"
     )
     sentry_error_cooldown_seconds: float = float(
         os.getenv("SENTRY_ERROR_COOLDOWN_SECONDS", "300")

@@ -158,8 +158,12 @@ class PaymentIntent:
             return False
         if self.status is not PaymentStatus.CONFIRMING or self.transaction is None:
             raise InvalidPaymentTransition(f"cannot confirm payment in {self.status}")
+        if confirmations < 0:
+            raise ValueError("confirmations cannot be negative")
         if confirmations < self.transaction.confirmations:
-            raise ValueError("confirmations cannot decrease")
+            # Load-balanced RPC backends disagree on the head; a lower reading
+            # is stale data, not a state change. Keep the highest one seen.
+            return False
         object.__setattr__(self.transaction, "confirmations", confirmations)
         at = now or self.transaction.observed_at
         self.updated_at = at

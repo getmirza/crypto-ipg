@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
 from uuid import UUID
@@ -34,6 +35,11 @@ class ChainGateway(Protocol):
     async def latest_block(self) -> int: ...
 
     last_scanned_block: int | None
+    last_scanned_block_time: datetime | None
+    last_head_block: int | None
+
+    @property
+    def last_rpc_endpoint(self) -> str | None: ...
 
 
 class EvmProvider:
@@ -56,6 +62,18 @@ class EvmProvider:
     @property
     def last_scanned_block(self) -> int | None:
         return self.gateway.last_scanned_block
+
+    @property
+    def last_scanned_block_time(self) -> datetime | None:
+        return self.gateway.last_scanned_block_time
+
+    @property
+    def last_head_block(self) -> int | None:
+        return self.gateway.last_head_block
+
+    @property
+    def last_rpc_endpoint(self) -> str | None:
+        return self.gateway.last_rpc_endpoint
 
     async def create_payment_target(self, payment_id: UUID) -> PaymentTarget:
         return PaymentTarget(

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -7,8 +7,9 @@ from app.application.payments import (
     CreatePaymentCommand,
     PaymentNotFound,
     PaymentService,
+    TransferRejected,
 )
-from app.domain.payment import BlockchainTransaction, Network, PaymentStatus
+from app.domain.payment import BlockchainTransaction, Network, PaymentIntent, PaymentStatus
 from app.infrastructure.memory import (
     InMemoryEventPublisher,
     InMemoryPaymentRepository,
@@ -124,3 +125,101 @@ async def test_observation_then_confirmation_emits_paid_once(
 async def test_merchant_cannot_read_another_merchants_payment(service: PaymentService) -> None:
     with pytest.raises(PaymentNotFound):
         await service.get(UUID(int=1), UUID(int=2))
+
+
+async def _waiting_payment(service: PaymentService, amount: str = "10") -> PaymentIntent:
+    return await service.create(
+        CreatePaymentCommand(
+            merchant_id=uuid4(),
+            idempotency_key=str(uuid4()),
+            amount=Decimal(amount),
+            currency="USDT",
+            network=Network.TRON,
+            callback_url="https://merchant.example/callback",
+        )
+    )
+
+
+def _transfer(to_address: str, amount: str, tx_hash: str = "tx-in") -> BlockchainTransaction:
+    return BlockchainTransaction(
+        id=uuid4(),
+        tx_hash=tx_hash,
+        network=Network.TRON,
+        from_address="sender",
+        to_address=to_address,
+        amount=Decimal(amount),
+        currency="USDT",
+        confirmations=0,
+        block_number=7,
+        observed_at=datetime.now(UTC),
+    )
+
+
+@pytest.mark.parametrize(("amount", "reason"), [("9.99", "underpaid"), ("10.01", "overpaid")])
+async def test_mismatched_transfer_is_recorded_once_and_payment_stays_open(
+    service: PaymentService,
+    repository: InMemoryPaymentRepository,
+    events: InMemoryEventPublisher,
+    amount: str,
+    reason: str,
+) -> None:
+    created = await _waiting_payment(service)
+    transfer = _transfer(created.wallet_address, amount)
+
+    for _ in range(2):  # a rescan of the same range must not duplicate it
+        with pytest.raises(TransferRejected) as raised:
+            await service.observe_transaction(transfer)
+        assert raised.value.reason == reason
+
+    rejected = [e for e in events.items if e.event_type == "payment.transfer_rejected"]
+    assert len(rejected) == 1
+    assert rejected[0].aggregate_id == created.id
+    assert rejected[0].payload["expected_amount"] == "10"
+    assert rejected[0].payload["amount"] == amount
+    assert repository.items[created.id].status is PaymentStatus.WAITING_PAYMENT
+
+
+async def test_transfer_to_an_expired_payment_is_recorded_not_matched(
+    service: PaymentService,
+    repository: InMemoryPaymentRepository,
+    events: InMemoryEventPublisher,
+) -> None:
+    created = await _waiting_payment(service)
+    assert await service.expire(now=created.expires_at) == 1
+
+    with pytest.raises(TransferRejected, match="payment is EXPIRED"):
+        await service.observe_transaction(_transfer(created.wallet_address, "10"))
+
+    assert repository.items[created.id].status is PaymentStatus.EXPIRED
+    rejected = [e for e in events.items if e.event_type == "payment.transfer_rejected"]
+    assert [e.payload["reason"] for e in rejected] == ["payment_not_waiting"]
+
+
+async def test_expire_only_touches_overdue_unpaid_payments(
+    service: PaymentService, repository: InMemoryPaymentRepository
+) -> None:
+    overdue = await _waiting_payment(service)
+    paid = await _waiting_payment(service, amount="5")
+    await service.observe_transaction(_transfer(paid.wallet_address, "5", tx_hash="tx-paid"))
+
+    assert await service.expire(now=overdue.expires_at - timedelta(seconds=1)) == 0
+    assert await service.expire(now=overdue.expires_at + timedelta(seconds=1)) == 1
+
+    assert repository.items[overdue.id].status is PaymentStatus.EXPIRED
+    assert repository.items[paid.id].status is PaymentStatus.CONFIRMING
+
+
+async def test_lower_confirmation_reading_is_ignored_without_an_event(
+    service: PaymentService, events: InMemoryEventPublisher
+) -> None:
+    created = await _waiting_payment(service)
+    detected = _transfer(created.wallet_address, "10", tx_hash="tx-conf")
+    object.__setattr__(detected, "confirmations", 9)
+    await service.observe_transaction(detected)
+    before = len(events.items)
+
+    payment = await service.update_confirmations(Network.TRON, "tx-conf", 3)
+
+    assert payment.transaction is not None
+    assert payment.transaction.confirmations == 9
+    assert len(events.items) == before
