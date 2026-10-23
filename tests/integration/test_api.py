@@ -190,9 +190,17 @@ async def test_quote_rejects_unsupported_currency(
     assert response.status_code == 400
 
 
-@pytest.mark.parametrize(("state", "code"), [("ok", 200), ("stalled", 503)])
+@pytest.mark.parametrize(
+    ("state", "catching_up", "code", "overall_catching_up"),
+    [
+        ("ok", False, 200, False),
+        ("stalled", False, 503, False),
+        # Catching up still answers 503, but says so.
+        ("stalled", True, 503, True),
+    ],
+)
 async def test_watcher_health_reports_lag_without_touching_readiness(
-    state: str, code: int
+    state: str, catching_up: bool, code: int, overall_catching_up: bool
 ) -> None:
     service = PaymentService(
         repository=InMemoryPaymentRepository(),
@@ -201,8 +209,22 @@ async def test_watcher_health_reports_lag_without_touching_readiness(
         payment_base_url="https://gateway.example/pay",
     )
     watchers = [
-        {"network": "BSC", "status": state, "cursor": 10, "head": 40, "lag_blocks": 30},
-        {"network": "TRON", "status": "ok", "cursor": 5, "head": 6, "lag_blocks": 1},
+        {
+            "network": "BSC",
+            "status": state,
+            "catching_up": catching_up,
+            "cursor": 10,
+            "head": 40,
+            "lag_blocks": 30,
+        },
+        {
+            "network": "TRON",
+            "status": "ok",
+            "catching_up": False,
+            "cursor": 5,
+            "head": 6,
+            "lag_blocks": 1,
+        },
     ]
     app = create_app(
         payment_service=service,
@@ -217,4 +239,6 @@ async def test_watcher_health_reports_lag_without_touching_readiness(
 
     assert response.status_code == code
     assert response.json()["status"] == state
+    assert response.json()["catching_up"] is overall_catching_up
     assert response.json()["watchers"][0]["lag_blocks"] == 30
+    assert response.json()["watchers"][0]["catching_up"] is catching_up

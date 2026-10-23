@@ -25,6 +25,15 @@ class SentryEventBudget:
 
 
 def event_fingerprint(event: Event) -> str:
+    # An explicit fingerprint is how GlitchTip groups the event into an issue,
+    # so it is also the budget key: one budget per issue, not per message.
+    fingerprint = event.get("fingerprint")
+    if (
+        isinstance(fingerprint, list)
+        and fingerprint
+        and "{{ default }}" not in fingerprint
+    ):
+        return "fingerprint:" + ":".join(str(part) for part in fingerprint)
     exception = event.get("exception")
     if isinstance(exception, dict):
         values = exception.get("values")

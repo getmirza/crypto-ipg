@@ -46,7 +46,8 @@ def build_app() -> object:
         chain_id=1,
         native_currency="ETH",
         head_safety_blocks=settings.watcher_head_safety_blocks,
-        max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
+        max_blocks_per_scan=settings.ethereum_max_blocks_per_scan,
+        block_fetch_concurrency=settings.ethereum_block_fetch_concurrency,
         history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
         failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={
@@ -64,7 +65,8 @@ def build_app() -> object:
         chain_id=56,
         native_currency="BNB",
         head_safety_blocks=settings.watcher_head_safety_blocks,
-        max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
+        max_blocks_per_scan=settings.bsc_max_blocks_per_scan,
+        block_fetch_concurrency=settings.bsc_block_fetch_concurrency,
         history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
         failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={
@@ -79,7 +81,8 @@ def build_app() -> object:
         chain_id=137,
         native_currency="POL",
         head_safety_blocks=settings.watcher_head_safety_blocks,
-        max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
+        max_blocks_per_scan=settings.polygon_max_blocks_per_scan,
+        block_fetch_concurrency=settings.polygon_block_fetch_concurrency,
         history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
         failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={

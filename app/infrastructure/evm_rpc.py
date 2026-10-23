@@ -57,9 +57,14 @@ class EvmRpcGateway:
         log_retry_delays: Sequence[float] = (0.5, 1.0),
         failover_cooldown_seconds: float = 60.0,
         chain_id: int | None = None,
+        block_fetch_concurrency: int = 8,
     ) -> None:
         if network not in {Network.ETHEREUM, Network.BSC, Network.POLYGON}:
             raise ValueError("EVM gateway requires an EVM network")
+        if max_blocks_per_scan < 1:
+            raise ValueError("max_blocks_per_scan must be at least 1")
+        if block_fetch_concurrency < 1:
+            raise ValueError("block_fetch_concurrency must be at least 1")
         self.network = network
         # When set, every endpoint is checked once before first use: it must
         # serve this chain and refuse eth_getLogs ranges past its head.
@@ -78,12 +83,17 @@ class EvmRpcGateway:
         self.native_currency = native_currency
         self.client = client or httpx.AsyncClient(timeout=20)
         self.max_blocks_per_scan = max_blocks_per_scan
+        # The blocks of one scan are fetched with at most this many requests
+        # in flight to the endpoint, so a public RPC's rate limit holds.
+        self.block_fetch_concurrency = block_fetch_concurrency
         self.head_safety_blocks = head_safety_blocks
         self.history_unavailable_after_blocks = history_unavailable_after_blocks
         self.log_retry_delays = tuple(log_retry_delays)
         self.last_scanned_block: int | None = None
         self.last_scanned_block_time: datetime | None = None
         self.last_head_block: int | None = None
+        # Newest block the last scan was allowed to read (head minus safety).
+        self.last_safe_head_block: int | None = None
 
     @property
     def rpc_url(self) -> str:
@@ -228,6 +238,7 @@ class EvmRpcGateway:
         latest = await self._latest_block_on(url)
         self.last_head_block = latest
         safe_latest = max(0, latest - self.head_safety_blocks)
+        self.last_safe_head_block = safe_latest
         start = safe_latest if after_block is None else after_block + 1
         end = min(safe_latest, start + self.max_blocks_per_scan - 1)
         if start > end:
@@ -265,8 +276,8 @@ class EvmRpcGateway:
         transactions: list[BlockchainTransaction] = []
         last_processed = after_block
         last_block_time: datetime | None = None
-        for block_number in range(start, end + 1):
-            block = await self._rpc(url, "eth_getBlockByNumber", [hex(block_number), True])
+        fetched = await self._fetch_blocks(url, start, end)
+        for block_number, block in zip(range(start, end + 1), fetched, strict=False):
             if block is None:
                 if block_number == start:
                     self._raise_missing_block(url, block_number, latest)
@@ -324,6 +335,49 @@ class EvmRpcGateway:
         if last_block_time is not None:
             self.last_scanned_block_time = last_block_time
         return transactions
+
+    async def _fetch_blocks(
+        self, url: str, start: int, end: int
+    ) -> list[dict[str, Any] | None]:
+        """
+        Fetch blocks ``start..end`` from one endpoint concurrently, in order.
+
+        The answer is what fetching them one by one would give: the blocks up
+        to and including the first missing one (null), or the error of the
+        first block that failed when no null comes before it. No block past a
+        missing or failed one is requested any more, so a rate limited
+        endpoint never sees more than ``block_fetch_concurrency`` requests in
+        flight and the scan fails over (or backs off) instead of piling on.
+        """
+        count = end - start + 1
+        results: list[dict[str, Any] | None] = [None] * count
+        errors: dict[int, Exception] = {}
+        stop = count  # index of the first missing or failed block seen so far
+        next_index = 0
+
+        async def fetch_next_blocks() -> None:
+            nonlocal next_index, stop
+            while next_index < stop:
+                index = next_index
+                next_index += 1
+                try:
+                    block = await self._rpc(
+                        url, "eth_getBlockByNumber", [hex(start + index), True]
+                    )
+                except Exception as exc:
+                    errors[index] = exc
+                    stop = min(stop, index)
+                    return
+                results[index] = block
+                if block is None:
+                    stop = min(stop, index)
+
+        await asyncio.gather(
+            *(fetch_next_blocks() for _ in range(min(self.block_fetch_concurrency, count)))
+        )
+        if stop in errors:
+            raise errors[stop]
+        return results[: stop + 1]
 
     async def _get_logs(
         self,

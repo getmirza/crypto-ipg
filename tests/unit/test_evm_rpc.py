@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import random
@@ -780,3 +781,154 @@ async def test_rate_limited_verification_is_retried_later() -> None:
         await gateway.latest_block()
     limited = False
     assert await gateway.latest_block() == 500
+
+
+def _native_block(number: int) -> dict[str, Any]:
+    block = _block(number)
+    block["transactions"] = [
+        {"hash": f"0xnative{number}", "from": "0xsender", "to": _TARGET, "value": hex(10**18)}
+    ]
+    return block
+
+
+class _SlowChain:
+    """
+    Chain at head ``latest`` whose block answers take real time.
+
+    Of every four blocks the later ones answer sooner, so a concurrent scan
+    sees them complete out of order. ``failing`` blocks get an immediate 429
+    from that host. Records the most block requests in flight at once.
+    """
+
+    def __init__(
+        self,
+        latest: int,
+        *,
+        missing: set[int] | None = None,
+        failing: dict[str, set[int]] | None = None,
+    ) -> None:
+        self.latest = latest
+        self.missing = missing or set()
+        self.failing = failing or {}
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.blocks: list[tuple[str, int]] = []
+        self.log_ranges: list[tuple[int, int]] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        method = payload["method"]
+        if method == "eth_blockNumber":
+            return _result(hex(self.latest))
+        if method == "eth_getLogs":
+            query = payload["params"][0]
+            start, end = int(query["fromBlock"], 16), int(query["toBlock"], 16)
+            self.log_ranges.append((start, end))
+            return _result(
+                [_log(block=n, tx_hash=f"0xtoken{n}", amount=1) for n in range(start, end + 1)]
+            )
+        number = int(payload["params"][0], 16)
+        self.blocks.append((request.url.host, number))
+        if number in self.failing.get(request.url.host, set()):
+            return httpx.Response(429, text="slow down")
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            await asyncio.sleep(0.001 * (4 - number % 4))
+        finally:
+            self.in_flight -= 1
+        if number in self.missing:
+            return _result(None)
+        return _result(_native_block(number))
+
+
+async def test_blocks_are_fetched_concurrently_within_the_cap_and_kept_in_order() -> None:
+    # One request at a time (~250 ms each on BSC) could not keep up with the
+    # ~133 blocks BSC makes a minute.
+    chain = _SlowChain(200)
+    gateway = _gateway(chain, max_blocks_per_scan=40, block_fetch_concurrency=6)
+
+    transactions = await gateway.scan(Network.POLYGON, after_block=99)
+
+    assert chain.max_in_flight == 6
+    assert sorted(number for _, number in chain.blocks) == list(range(100, 140))
+    native = [tx.block_number for tx in transactions if tx.currency == "POL"]
+    assert native == list(range(100, 140))
+    tokens = [tx.block_number for tx in transactions if tx.currency == "USDC"]
+    assert tokens == list(range(100, 140))
+    assert chain.log_ranges == [(100, 139)]
+    assert gateway.last_scanned_block == 139
+    assert gateway.last_safe_head_block == 188
+
+
+async def test_missing_block_mid_range_stops_new_requests_and_keeps_the_prefix() -> None:
+    chain = _SlowChain(200, missing={103})
+    gateway = _gateway(chain, max_blocks_per_scan=40, block_fetch_concurrency=3)
+
+    transactions = await gateway.scan(Network.POLYGON, after_block=99)
+
+    assert gateway.last_scanned_block == 102
+    assert chain.log_ranges == [(100, 102)]
+    assert {tx.block_number for tx in transactions} == {100, 101, 102}
+    # Only requests already in flight when block 103 came back null were sent.
+    assert max(number for _, number in chain.blocks) < 103 + 3
+
+
+async def test_missing_first_block_is_still_raised_with_concurrent_fetches() -> None:
+    chain = _SlowChain(200, missing=set(range(100, 140)))
+    gateway = _gateway(chain, max_blocks_per_scan=40)
+
+    with pytest.raises(NodeBehindError, match="returned no block 100"):
+        await gateway.scan(Network.POLYGON, after_block=99)
+    assert gateway.last_scanned_block is None
+    assert chain.log_ranges == []
+
+
+async def test_error_past_a_missing_block_is_ignored_like_a_sequential_scan() -> None:
+    # Block 104 is rate limited at once while block 102 is still in flight
+    # and then comes back null: one by one, 104 would never have been asked.
+    chain = _SlowChain(200, missing={102}, failing={"rpc.example": {104}})
+    gateway = _gateway(chain, max_blocks_per_scan=10, block_fetch_concurrency=8)
+
+    await gateway.scan(Network.POLYGON, after_block=99)
+
+    assert ("rpc.example", 104) in chain.blocks
+    assert gateway.last_scanned_block == 101
+    assert chain.log_ranges == [(100, 101)]
+
+
+async def test_rate_limited_block_stops_the_scan_and_fails_over() -> None:
+    chain = _SlowChain(200, failing={"primary.example": {105}})
+    gateway = _gateway(
+        chain,
+        urls=["https://primary.example", "https://backup.example"],
+        max_blocks_per_scan=40,
+        block_fetch_concurrency=4,
+    )
+
+    await gateway.scan(Network.POLYGON, after_block=99)
+
+    assert gateway.last_rpc_endpoint == "backup.example"
+    assert gateway.last_scanned_block == 139
+    primary = [number for host, number in chain.blocks if host == "primary.example"]
+    # Nothing past the rate limited block was asked of the primary.
+    assert max(primary) == 105
+    backup = sorted(number for host, number in chain.blocks if host == "backup.example")
+    assert backup == list(range(100, 140))
+
+
+async def test_rate_limited_block_of_the_only_endpoint_is_transient() -> None:
+    chain = _SlowChain(200, failing={"rpc.example": {101}})
+    gateway = _gateway(chain, max_blocks_per_scan=20)
+
+    with pytest.raises(TransientRpcError, match="HTTP 429"):
+        await gateway.scan(Network.POLYGON, after_block=99)
+    assert gateway.last_scanned_block is None
+
+
+@pytest.mark.parametrize(
+    "options", [{"max_blocks_per_scan": 0}, {"block_fetch_concurrency": 0}]
+)
+def test_scan_size_and_concurrency_must_be_positive(options: dict[str, int]) -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        _gateway(_chain(100, []), **options)

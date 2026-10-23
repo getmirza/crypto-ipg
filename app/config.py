@@ -27,6 +27,23 @@ def _rpc_urls(network: str, default: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value.replace(",", " ").split()))
 
 
+def _watcher_int(
+    network: str, name: str, default: str, *, chain_default: str | None = None
+) -> int:
+    """
+    ``<NETWORK>_<NAME>`` for one chain, else the global ``WATCHER_<NAME>``.
+
+    A chain with its own ``chain_default`` ignores the global value: that
+    default exists because the chain needs a different one.
+    """
+    value = os.getenv(f"{network}_{name}")
+    if value:
+        return int(value)
+    if chain_default is not None:
+        return int(chain_default)
+    return int(os.getenv(f"WATCHER_{name}") or default)
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     # fastapi-mongo-base uses project_name as the MongoDB database name.
@@ -69,6 +86,24 @@ class Settings(config.Settings):
     watcher_interval_seconds: float = float(os.getenv("WATCHER_INTERVAL_SECONDS", "5"))
     watcher_max_blocks_per_scan: int = int(
         os.getenv("WATCHER_MAX_BLOCKS_PER_SCAN", "20")
+    )
+    # Per EVM chain: <NETWORK>_MAX_BLOCKS_PER_SCAN overrides the global value.
+    ethereum_max_blocks_per_scan: int = _watcher_int("ETHEREUM", "MAX_BLOCKS_PER_SCAN", "20")
+    # BSC makes ~133 blocks a minute (3 s blocks), more than 20-block scans keep
+    # up with through a slow RPC, so it scans 100 unless BSC_MAX_BLOCKS_PER_SCAN
+    # says otherwise; WATCHER_MAX_BLOCKS_PER_SCAN does not shrink it.
+    bsc_max_blocks_per_scan: int = _watcher_int(
+        "BSC", "MAX_BLOCKS_PER_SCAN", "20", chain_default="100"
+    )
+    polygon_max_blocks_per_scan: int = _watcher_int("POLYGON", "MAX_BLOCKS_PER_SCAN", "20")
+    # Block requests in flight per scan (WATCHER_BLOCK_FETCH_CONCURRENCY), with
+    # the same per-chain override.
+    ethereum_block_fetch_concurrency: int = _watcher_int(
+        "ETHEREUM", "BLOCK_FETCH_CONCURRENCY", "8"
+    )
+    bsc_block_fetch_concurrency: int = _watcher_int("BSC", "BLOCK_FETCH_CONCURRENCY", "8")
+    polygon_block_fetch_concurrency: int = _watcher_int(
+        "POLYGON", "BLOCK_FETCH_CONCURRENCY", "8"
     )
     watcher_backoff_initial_seconds: float = float(
         os.getenv("WATCHER_BACKOFF_INITIAL_SECONDS", "15")

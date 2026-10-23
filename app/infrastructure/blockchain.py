@@ -37,6 +37,8 @@ class ChainGateway(Protocol):
     last_scanned_block: int | None
     last_scanned_block_time: datetime | None
     last_head_block: int | None
+    last_safe_head_block: int | None
+    max_blocks_per_scan: int
 
     @property
     def last_rpc_endpoint(self) -> str | None: ...
@@ -70,6 +72,14 @@ class EvmProvider:
     @property
     def last_head_block(self) -> int | None:
         return self.gateway.last_head_block
+
+    @property
+    def last_safe_head_block(self) -> int | None:
+        return self.gateway.last_safe_head_block
+
+    @property
+    def max_blocks_per_scan(self) -> int:
+        return self.gateway.max_blocks_per_scan
 
     @property
     def last_rpc_endpoint(self) -> str | None:
