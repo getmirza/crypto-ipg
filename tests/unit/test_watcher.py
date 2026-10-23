@@ -24,6 +24,9 @@ from app.infrastructure.rpc_errors import (
     NodeBehindError,
     TransientRpcError,
 )
+from app.monitoring.sentry_budget import event_fingerprint
+from app.monitoring.sentry_scope import watcher_scope
+from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.transport import Transport
 
 
@@ -34,12 +37,16 @@ class _Provider:
         self.last_scanned_block: int | None = None
         self.last_scanned_block_time: datetime | None = None
         self.last_head_block: int | None = None
+        self.last_safe_head_block: int | None = None
+        self.max_blocks_per_scan = 20
         self.last_rpc_endpoint: str | None = "rpc.example"
         self.latest = 1_000
         self.error: Exception | None = None
         self.transactions: list[BlockchainTransaction] = []
         self.scan_to: int | None = None
         self.block_time: datetime | None = None
+        # When set, scans read at most max_blocks_per_scan up to latest - safety.
+        self.head_safety: int | None = None
 
     async def latest_block(self) -> int:
         return self.latest
@@ -49,8 +56,13 @@ class _Provider:
 
     async def scan_transactions(self, after_block: int | None) -> list[BlockchainTransaction]:
         self.last_head_block = self.latest
+        if self.head_safety is not None:
+            self.last_safe_head_block = self.latest - self.head_safety
         if self.error is not None:
             raise self.error
+        if self.head_safety is not None and after_block is not None:
+            assert self.last_safe_head_block is not None
+            self.scan_to = min(self.last_safe_head_block, after_block + self.max_blocks_per_scan)
         self.last_scanned_block = self.scan_to if self.scan_to is not None else after_block
         self.last_scanned_block_time = self.block_time or datetime.now(UTC)
         return list(self.transactions)
@@ -716,3 +728,206 @@ async def test_each_watcher_gets_its_own_sentry_scope() -> None:
         assert crumbs == [f"call {network}"]
         assert event["message"] == f"failure on {network}"
         assert event["tags"]["scan_id"]
+
+
+def _behind_watcher(cursor: int) -> tuple[TransactionWatcher, _Provider, _FakeCursorRepository]:
+    """A BSC watcher whose provider scans real ranges below a moving safe head."""
+    provider = _Provider(Network.BSC)
+    provider.head_safety = 12
+    provider.max_blocks_per_scan = 20
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.BSC] = cursor
+    service = AsyncMock()
+    service.repository.list_confirming.return_value = []
+    watcher = TransactionWatcher(
+        service,
+        provider,  # type: ignore[arg-type]
+        cursors,
+    )
+    return watcher, provider, cursors
+
+
+async def test_watcher_behind_scans_again_at_once_until_caught_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # BSC makes ~133 blocks a minute. Sleeping 5 s after every 20-block scan
+    # let the cursor fall ~10 blocks a minute further behind (lag ~2300).
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 4))
+    watcher, provider, cursors = _behind_watcher(cursor=900)
+    worker = WatcherWorker([watcher], interval_seconds=5)
+
+    await _run_until_cancelled(worker)
+
+    # Safe head 988: 900 -> 920 -> 940 -> 960 still leave a full scan waiting;
+    # 980 leaves 8 blocks, so the watcher is caught up and sleeps again.
+    assert [save for _, save in cursors.saves] == [920, 940, 960, 980]
+    assert sleeps == [0, 0, 0, 5]
+
+
+async def test_errors_keep_their_backoff_while_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 3))
+    watcher, provider, _ = _behind_watcher(cursor=100)
+    provider.error = TransientRpcError("BSC RPC HTTP 429 from rpc.example (eth_getBlockByNumber)")
+    worker = WatcherWorker([watcher], interval_seconds=5, backoff_initial_seconds=15)
+
+    await _run_until_cancelled(worker)
+
+    assert sleeps == [15, 30, 60]
+
+
+async def test_scan_that_did_not_advance_never_skips_the_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(asyncio, "sleep", _cancel_after(sleeps, 2))
+    watcher, provider, _ = _behind_watcher(cursor=100)
+    provider.head_safety = None  # reports a backlog, but scans nothing
+    provider.last_safe_head_block = 988
+    worker = WatcherWorker([watcher], interval_seconds=5)
+
+    await _run_until_cancelled(worker)
+
+    assert sleeps == [5, 5]
+
+
+class _Clock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+async def test_health_tells_a_watcher_catching_up_from_a_stuck_one() -> None:
+    clock = _Clock(datetime(2026, 10, 23, 6, 0, tzinfo=UTC))
+    watcher, provider, _ = _behind_watcher(cursor=10_000)
+    watcher._clock = clock
+    provider.max_blocks_per_scan = 100
+    provider.latest = 12_000
+    provider.block_time = clock.now - timedelta(hours=1)  # still stalled
+    worker = WatcherWorker([watcher], stall_alert_seconds=600, clock=clock)
+
+    async def scan_after(seconds: float) -> None:
+        clock.now += timedelta(seconds=seconds)
+        provider.latest += round(seconds * 133 / 60)
+        await worker._run_scan(watcher)
+
+    for _ in range(6):
+        await scan_after(10)
+
+    status = worker.status()[0]
+    assert status["status"] == "stalled"
+    assert status["catching_up"] is True
+    lag_change = status["lag_change_per_minute"]
+    assert isinstance(lag_change, int) and lag_change < 0
+
+    # The RPC starts failing: the cursor stops while the head moves on.
+    provider.error = HistoryUnavailableError("pruned")
+    for _ in range(3):
+        await scan_after(60)
+
+    status = worker.status()[0]
+    assert status["status"] == "stalled"
+    assert status["catching_up"] is False
+    lag_change = status["lag_change_per_minute"]
+    assert isinstance(lag_change, int) and lag_change > 0
+
+
+async def test_a_caught_up_watcher_is_not_catching_up() -> None:
+    clock = _Clock(datetime(2026, 10, 23, 6, 0, tzinfo=UTC))
+    watcher, provider, _ = _behind_watcher(cursor=975)
+    watcher._clock = clock
+    worker = WatcherWorker([watcher], clock=clock)
+
+    for _ in range(3):
+        clock.now += timedelta(seconds=5)
+        provider.latest += 11
+        provider.block_time = clock.now
+        await worker._run_scan(watcher)
+
+    status = worker.status()[0]
+    assert status["status"] == "ok"
+    assert status["catching_up"] is False
+
+
+async def test_watcher_alerts_group_by_condition_and_network_not_by_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Production: the stall alert embedded cursor, head, lag and age, so
+    # GlitchTip opened a new issue every 5 minutes (CRYPTO-IPG-3..R).
+    captured: list[dict[str, Any]] = []
+
+    class _Discard(Transport):
+        def capture_envelope(self, envelope: Any) -> None:
+            del envelope
+
+    def keep(event: Any, hint: Any) -> None:
+        captured.append(event)
+
+    now = datetime(2026, 10, 23, 6, 0, tzinfo=UTC)
+    provider = _Provider(Network.BSC)
+    provider.error = HistoryUnavailableError("BSC RPC cannot serve block 129265487")
+    provider.latest = 129_267_427
+    cursors = _FakeCursorRepository()
+    cursors.cursors[Network.BSC] = 129_265_486
+    watcher = TransactionWatcher(
+        service=AsyncMock(),  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
+        cursor_repository=cursors,
+    )
+    watcher.state.started_at = now - timedelta(minutes=30)
+    clock = _Clock(now)
+    worker = WatcherWorker(
+        [watcher], stall_alert_seconds=600, error_log_cooldown_seconds=0, clock=clock
+    )
+
+    sentry_sdk.init(
+        dsn="https://public@sentry.invalid/1",
+        transport=_Discard,
+        default_integrations=False,
+        integrations=[LoggingIntegration(level=None, event_level=logging.WARNING)],
+        send_client_reports=False,
+        before_send=keep,
+    )
+    try:
+        with watcher_scope("BSC"):
+            for _ in range(2):
+                clock.now += timedelta(minutes=5)
+                provider.latest += 665
+                await worker._run_scan(watcher)
+            provider.error = None
+            provider.scan_to = 129_267_000
+            provider.block_time = clock.now
+            await worker._run_scan(watcher)
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+
+    def events(alert: str) -> list[dict[str, Any]]:
+        return [event for event in captured if event["tags"].get("alert") == alert]
+
+    stalled = events("watcher-stalled")
+    assert len(stalled) == 2
+    assert [event["fingerprint"] for event in stalled] == [["watcher-stalled", "BSC"]] * 2
+    messages = [event["logentry"]["formatted"] for event in stalled]
+    assert messages[0] != messages[1]
+    assert "lag 2606 blocks" in messages[0] and "lag 3271 blocks" in messages[1]
+    assert [event["extra"]["head"] for event in stalled] == [129_268_092, 129_268_757]
+    assert all(event["extra"]["cursor"] == 129_265_486 for event in stalled)
+    assert all(event["tags"]["network"] == "BSC" for event in stalled)
+    assert all(event["tags"]["catching_up"] == "False" for event in stalled)
+    # The Sentry budget keys on the same fingerprint, not on the numbers.
+    assert len({event_fingerprint(event) for event in stalled}) == 1
+
+    history = events("watcher-history-unavailable")
+    assert len(history) == 2
+    assert all(event["fingerprint"] == ["watcher-history-unavailable", "BSC"] for event in history)
+    assert event_fingerprint(history[0]) != event_fingerprint(stalled[0])
+
+    recovered = events("watcher-recovered")
+    assert len(recovered) == 1
+    assert recovered[0]["fingerprint"] == ["watcher-recovered", "BSC"]

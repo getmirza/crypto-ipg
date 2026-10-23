@@ -199,12 +199,19 @@ def create_app(
         @router.get("/health/watchers")
         async def watcher_health() -> JSONResponse:
             watchers = status_source()
-            stalled = any(item.get("status") == "stalled" for item in watchers)
+            stalled = [item for item in watchers if item.get("status") == "stalled"]
             return JSONResponse(
                 status_code=(
                     status.HTTP_503_SERVICE_UNAVAILABLE if stalled else status.HTTP_200_OK
                 ),
-                content={"status": "stalled" if stalled else "ok", "watchers": watchers},
+                content={
+                    "status": "stalled" if stalled else "ok",
+                    # True when every stalled watcher is shrinking its lag on
+                    # its own: catching up, not stuck.
+                    "catching_up": bool(stalled)
+                    and all(item.get("catching_up") is True for item in stalled),
+                    "watchers": watchers,
+                },
             )
 
     @router.get("/rates", response_model=RateBookResponse)

@@ -86,6 +86,8 @@ class TronRpcGateway:
         self.last_scanned_block: int | None = None
         self.last_scanned_block_time: datetime | None = None
         self.last_head_block: int | None = None
+        # Newest solid block the last scan was allowed to read.
+        self.last_safe_head_block: int | None = None
 
     @property
     def rpc_url(self) -> str:
@@ -167,6 +169,7 @@ class TronRpcGateway:
         latest = await self._latest_block_on(url)
         self.last_head_block = latest
         solid = await self._latest_solid_block_on(url)
+        self.last_safe_head_block = solid
         start = solid if after_block is None else after_block + 1
         end = min(solid, start + self.max_blocks_per_scan - 1)
         found: list[BlockchainTransaction] = []

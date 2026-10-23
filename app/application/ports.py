@@ -39,6 +39,14 @@ class BlockchainProvider(Protocol):
     @property
     def last_head_block(self) -> int | None: ...
 
+    # Newest block the last scan attempt was allowed to read (settled head).
+    @property
+    def last_safe_head_block(self) -> int | None: ...
+
+    # Most blocks one scan reads; a watcher further behind scans again at once.
+    @property
+    def max_blocks_per_scan(self) -> int: ...
+
     # Host (never the full URL) of the RPC endpoint that answered last.
     @property
     def last_rpc_endpoint(self) -> str | None: ...

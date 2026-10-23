@@ -27,6 +27,11 @@ def _rpc_urls(network: str, default: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value.replace(",", " ").split()))
 
 
+def _watcher_int(network: str, name: str, default: str) -> int:
+    """``<NETWORK>_<NAME>`` for one chain, else the global ``WATCHER_<NAME>``."""
+    return int(os.getenv(f"{network}_{name}") or os.getenv(f"WATCHER_{name}") or default)
+
+
 @dataclasses.dataclass
 class Settings(config.Settings):
     # fastapi-mongo-base uses project_name as the MongoDB database name.
@@ -69,6 +74,19 @@ class Settings(config.Settings):
     watcher_interval_seconds: float = float(os.getenv("WATCHER_INTERVAL_SECONDS", "5"))
     watcher_max_blocks_per_scan: int = int(
         os.getenv("WATCHER_MAX_BLOCKS_PER_SCAN", "20")
+    )
+    # Per EVM chain: <NETWORK>_MAX_BLOCKS_PER_SCAN overrides the global value.
+    ethereum_max_blocks_per_scan: int = _watcher_int("ETHEREUM", "MAX_BLOCKS_PER_SCAN", "20")
+    bsc_max_blocks_per_scan: int = _watcher_int("BSC", "MAX_BLOCKS_PER_SCAN", "20")
+    polygon_max_blocks_per_scan: int = _watcher_int("POLYGON", "MAX_BLOCKS_PER_SCAN", "20")
+    # Block requests in flight per scan (WATCHER_BLOCK_FETCH_CONCURRENCY), with
+    # the same per-chain override.
+    ethereum_block_fetch_concurrency: int = _watcher_int(
+        "ETHEREUM", "BLOCK_FETCH_CONCURRENCY", "8"
+    )
+    bsc_block_fetch_concurrency: int = _watcher_int("BSC", "BLOCK_FETCH_CONCURRENCY", "8")
+    polygon_block_fetch_concurrency: int = _watcher_int(
+        "POLYGON", "BLOCK_FETCH_CONCURRENCY", "8"
     )
     watcher_backoff_initial_seconds: float = float(
         os.getenv("WATCHER_BACKOFF_INITIAL_SECONDS", "15")

@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from app.application.payments import PaymentNotFound, PaymentService, TransferRejected
 from app.application.ports import BlockchainProvider, ChainCursorRepository
@@ -15,8 +16,12 @@ from app.infrastructure.rpc_errors import (
     HistoryUnavailableError,
     TransientRpcError,
 )
-from app.monitoring.sentry_scope import start_scan, watcher_scope
+from app.monitoring.sentry_scope import alert_scope, start_scan, watcher_scope
 from app.tracing import get_trace_id, new_trace_id, trace_scope
+
+# Lag samples this old are compared with the newest one to tell a watcher that
+# is catching up (lag shrinking) from one that is stuck.
+LAG_TREND_WINDOW_SECONDS = 120.0
 
 
 def _utcnow() -> datetime:
@@ -46,12 +51,56 @@ class WatcherState:
     consecutive_failures: int = 0
     last_error_type: str | None = None
     rpc_endpoint: str | None = None
+    # Newest block the last scan could read, and how many blocks one scan reads.
+    safe_head: int | None = None
+    max_blocks_per_scan: int | None = None
+    last_scan_advanced: bool = False
+    lag_samples: deque[tuple[datetime, int]] = field(default_factory=deque)
 
     @property
     def lag_blocks(self) -> int | None:
         if self.head is None or self.cursor is None:
             return None
         return max(0, self.head - self.cursor)
+
+    @property
+    def has_backlog(self) -> bool:
+        """At least one full scan of settled blocks is waiting below the safe head."""
+        if self.safe_head is None or self.cursor is None or not self.max_blocks_per_scan:
+            return False
+        return self.safe_head - self.cursor >= self.max_blocks_per_scan
+
+    def record_lag(self, now: datetime) -> None:
+        lag = self.lag_blocks
+        if lag is None:
+            return
+        samples = self.lag_samples
+        samples.append((now, lag))
+        # Keep as reference the newest sample that is at least a window old.
+        horizon = now - timedelta(seconds=LAG_TREND_WINDOW_SECONDS)
+        while len(samples) > 1 and samples[1][0] <= horizon:
+            samples.popleft()
+
+    def lag_change_per_minute(self) -> float | None:
+        """How fast the lag grew (positive) or shrank (negative) recently."""
+        if len(self.lag_samples) < 2:
+            return None
+        (since, old_lag), (latest, lag) = self.lag_samples[0], self.lag_samples[-1]
+        minutes = (latest - since).total_seconds() / 60
+        if minutes <= 0:
+            return None
+        return (lag - old_lag) / minutes
+
+    @property
+    def catching_up(self) -> bool:
+        """Behind by at least a full scan, scanning fine, and the lag is shrinking."""
+        change = self.lag_change_per_minute()
+        return (
+            self.has_backlog
+            and self.consecutive_failures == 0
+            and change is not None
+            and change < 0
+        )
 
     def behind_seconds(self, now: datetime) -> float:
         """Age of the newest scanned block (or of the watcher, before any)."""
@@ -60,11 +109,16 @@ class WatcherState:
 
     def snapshot(self, now: datetime, *, stall_after_seconds: float) -> dict[str, object]:
         behind = self.behind_seconds(now)
+        change = self.lag_change_per_minute()
         return {
             "network": self.network.value,
             "status": "stalled" if behind >= stall_after_seconds else "ok",
+            # A stalled watcher that is catching up needs time, not an operator.
+            "catching_up": self.catching_up,
+            "lag_change_per_minute": round(change) if change is not None else None,
             "cursor": self.cursor,
             "head": self.head,
+            "safe_head": self.safe_head,
             "lag_blocks": self.lag_blocks,
             "behind_seconds": round(behind),
             "last_block_time": _iso(self.last_block_time),
@@ -136,11 +190,13 @@ class TransactionWatcher:
         cursor_repository: ChainCursorRepository | None = None,
         *,
         expire_payments: bool = False,
+        clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         self.service = service
         self.provider = provider
         self.cursor_repository = cursor_repository
         self.expire_payments = expire_payments
+        self._clock = clock
         self.state = WatcherState(provider.network)
 
     async def scan_once(self, after_block: int | None = None) -> int:
@@ -216,16 +272,24 @@ class TransactionWatcher:
         state = self.state
         if scanned_to is not None:
             if state.cursor is None or scanned_to > state.cursor:
-                state.last_advance_at = _utcnow()
+                state.last_advance_at = self._clock()
             state.cursor = scanned_to
         state.last_block_time = self.provider.last_scanned_block_time or state.last_block_time
 
     def _record(self, report: ScanReport) -> None:
         state = self.state
-        now = _utcnow()
+        now = self._clock()
         state.last_scan_at = now
         if report.head is not None:
             state.head = report.head
+        if self.provider.last_safe_head_block is not None:
+            state.safe_head = self.provider.last_safe_head_block
+        state.max_blocks_per_scan = self.provider.max_blocks_per_scan
+        state.last_scan_advanced = (
+            report.outcome == "ok"
+            and report.to_block is not None
+            and (report.cursor_before is None or report.to_block > report.cursor_before)
+        )
         state.rpc_endpoint = report.rpc_endpoint or state.rpc_endpoint
         if report.outcome == "ok":
             state.last_success_at = now
@@ -234,6 +298,7 @@ class TransactionWatcher:
         elif report.outcome == "error":
             state.consecutive_failures += 1
             state.last_error_type = report.error_type
+        state.record_lag(now)
 
     @staticmethod
     def _log_rejected(exc: TransferRejected) -> None:
@@ -347,20 +412,45 @@ class WatcherWorker:
                 self._log_history_unavailable(watcher, exc)
                 delay = self._consume_backoff(network)
             except TransientRpcError as exc:
-                logging.warning(
-                    "Transient RPC failure for %s: %s",
+                with alert_scope(
+                    "watcher-rpc-transient",
                     network.value,
-                    exc,
-                )
+                    type(exc).__name__,
+                    extra=self._alert_numbers(watcher.state),
+                ):
+                    logging.warning(
+                        "Transient RPC failure for %s: %s",
+                        network.value,
+                        exc,
+                    )
                 delay = self._consume_backoff(network)
             except Exception as exc:
                 self._log_unexpected(network, exc)
                 delay = self.interval_seconds
             else:
                 self._backoffs.pop(network, None)
-                delay = self.interval_seconds
+                # Sleeping after every scan capped a watcher at one scan per
+                # interval, slower than BSC makes blocks. A scan that advanced
+                # and still left a full scan of settled blocks waiting goes
+                # again at once; a caught-up watcher keeps its pace, and
+                # errors keep their backoff.
+                state = watcher.state
+                behind = state.last_scan_advanced and state.has_backlog
+                delay = 0.0 if behind else self.interval_seconds
             self._check_progress(watcher)
         return delay
+
+    @staticmethod
+    def _alert_numbers(state: WatcherState) -> dict[str, object]:
+        return {
+            "cursor": state.cursor,
+            "head": state.head,
+            "safe_head": state.safe_head,
+            "lag_blocks": state.lag_blocks,
+            "lag_change_per_minute": state.lag_change_per_minute(),
+            "consecutive_failures": state.consecutive_failures,
+            "rpc_endpoint": state.rpc_endpoint,
+        }
 
     def _check_progress(self, watcher: TransactionWatcher) -> None:
         """Make a cursor that stopped following the chain loud."""
@@ -371,28 +461,47 @@ class WatcherWorker:
         if behind >= self.stall_alert_seconds:
             self._stalled.add(network)
             if self._should_log(fingerprint):
-                logging.error(
-                    "Blockchain watcher for %s is stalled: cursor %s, head %s, "
-                    "lag %s blocks, newest scanned block is %ss old, "
-                    "%s consecutive failures (last error: %s)",
+                change = state.lag_change_per_minute()
+                progress = (
+                    f"catching up, lag shrinking {-round(change or 0)} blocks/min"
+                    if state.catching_up
+                    else "not catching up"
+                )
+                with alert_scope(
+                    "watcher-stalled",
+                    network.value,
+                    tags={
+                        "catching_up": state.catching_up,
+                        "last_error_type": state.last_error_type or "none",
+                    },
+                    extra={**self._alert_numbers(state), "behind_seconds": round(behind)},
+                ):
+                    logging.error(
+                        "Blockchain watcher for %s is stalled: cursor %s, head %s, "
+                        "lag %s blocks, newest scanned block is %ss old, "
+                        "%s consecutive failures (last error: %s); %s",
+                        network.value,
+                        state.cursor,
+                        state.head,
+                        state.lag_blocks,
+                        round(behind),
+                        state.consecutive_failures,
+                        state.last_error_type or "none",
+                        progress,
+                    )
+        elif network in self._stalled:
+            self._stalled.discard(network)
+            self._last_error_log_at.pop(fingerprint, None)
+            with alert_scope(
+                "watcher-recovered", network.value, extra=self._alert_numbers(state)
+            ):
+                logging.warning(
+                    "Blockchain watcher for %s recovered: cursor %s, head %s, lag %s blocks",
                     network.value,
                     state.cursor,
                     state.head,
                     state.lag_blocks,
-                    round(behind),
-                    state.consecutive_failures,
-                    state.last_error_type or "none",
                 )
-        elif network in self._stalled:
-            self._stalled.discard(network)
-            self._last_error_log_at.pop(fingerprint, None)
-            logging.warning(
-                "Blockchain watcher for %s recovered: cursor %s, head %s, lag %s blocks",
-                network.value,
-                state.cursor,
-                state.head,
-                state.lag_blocks,
-            )
 
     async def _handle_stale_cursor(
         self, watcher: TransactionWatcher, exc: CursorStaleError
@@ -404,24 +513,34 @@ class WatcherWorker:
             )
         except CursorMoveRefused as refused:
             if self._should_log(f"cursor-refused:{network.value}"):
-                logging.error(
-                    "Not resetting %s cursor after %s: %s",
+                with alert_scope(
+                    "watcher-cursor-refused",
                     network.value,
-                    exc,
-                    refused,
-                )
+                    extra=self._alert_numbers(watcher.state),
+                ):
+                    logging.error(
+                        "Not resetting %s cursor after %s: %s",
+                        network.value,
+                        exc,
+                        refused,
+                    )
             return
         except Exception as reset_exc:
             self._log_unexpected(network, reset_exc)
             return
         fingerprint = f"cursor-stale:{network.value}"
         if self._should_log(fingerprint):
-            logging.warning(
-                "Reset stale %s cursor to %s after: %s",
+            with alert_scope(
+                "watcher-cursor-reset",
                 network.value,
-                reset_to,
-                exc,
-            )
+                extra={"reset_to": reset_to},
+            ):
+                logging.warning(
+                    "Reset stale %s cursor to %s after: %s",
+                    network.value,
+                    reset_to,
+                    exc,
+                )
 
     def _log_history_unavailable(
         self, watcher: TransactionWatcher, exc: HistoryUnavailableError
@@ -429,15 +548,20 @@ class WatcherWorker:
         network = watcher.provider.network
         if not self._should_log(f"history:{network.value}"):
             return
-        logging.error(
-            "RPC cannot serve %s history at cursor %s (head %s): %s. The cursor "
-            "stays put; configure an RPC that keeps this history or have an "
-            "operator move the cursor deliberately.",
+        with alert_scope(
+            "watcher-history-unavailable",
             network.value,
-            watcher.state.cursor,
-            watcher.state.head,
-            exc,
-        )
+            extra=self._alert_numbers(watcher.state),
+        ):
+            logging.error(
+                "RPC cannot serve %s history at cursor %s (head %s): %s. The cursor "
+                "stays put; configure an RPC that keeps this history or have an "
+                "operator move the cursor deliberately.",
+                network.value,
+                watcher.state.cursor,
+                watcher.state.head,
+                exc,
+            )
 
     def _consume_backoff(self, network: Network) -> float:
         delay = self._backoffs.get(network, self.backoff_initial_seconds)

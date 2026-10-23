@@ -114,6 +114,8 @@ class StaticProvider:
         self.last_scanned_block: int | None = None
         self.last_scanned_block_time: datetime | None = None
         self.last_head_block: int | None = None
+        self.last_safe_head_block: int | None = None
+        self.max_blocks_per_scan = 100
         self.last_rpc_endpoint: str | None = None
 
     async def create_payment_target(self, payment_id: UUID) -> PaymentTarget:
