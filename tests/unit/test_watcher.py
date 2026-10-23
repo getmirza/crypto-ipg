@@ -931,3 +931,139 @@ async def test_watcher_alerts_group_by_condition_and_network_not_by_numbers(
     recovered = events("watcher-recovered")
     assert len(recovered) == 1
     assert recovered[0]["fingerprint"] == ["watcher-recovered", "BSC"]
+
+
+class _CapturedEvents:
+    """Sentry with its default logging levels: ERROR records become events."""
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def __enter__(self) -> "_CapturedEvents":
+        class _Discard(Transport):
+            def capture_envelope(self, envelope: Any) -> None:
+                del envelope
+
+        def keep(event: Any, hint: Any) -> None:
+            self.events.append(event)
+
+        sentry_sdk.init(
+            dsn="https://public@sentry.invalid/1",
+            transport=_Discard,
+            default_integrations=False,
+            integrations=[LoggingIntegration()],
+            send_client_reports=False,
+            before_send=keep,
+        )
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+
+    def stalled(self) -> list[dict[str, Any]]:
+        return [e for e in self.events if e.get("tags", {}).get("alert") == "watcher-stalled"]
+
+
+def _catching_up_worker() -> tuple[TransactionWatcher, _Provider, WatcherWorker, _Clock]:
+    clock = _Clock(datetime(2026, 10, 23, 6, 0, tzinfo=UTC))
+    watcher, provider, _ = _behind_watcher(cursor=10_000)
+    watcher._clock = clock
+    provider.max_blocks_per_scan = 100
+    provider.latest = 12_000
+    provider.block_time = clock.now - timedelta(hours=1)  # stalled the whole time
+    worker = WatcherWorker(
+        [watcher], stall_alert_seconds=600, error_log_cooldown_seconds=300, clock=clock
+    )
+    return watcher, provider, worker, clock
+
+
+async def _scan_after(
+    worker: WatcherWorker,
+    watcher: TransactionWatcher,
+    provider: _Provider,
+    clock: _Clock,
+    seconds: float,
+) -> None:
+    clock.now += timedelta(seconds=seconds)
+    provider.latest += round(seconds * 133 / 60)
+    await worker._run_scan(watcher)
+
+
+async def test_stall_while_catching_up_is_a_warning_without_a_sentry_event(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Owner decision: a watcher shrinking its lag on its own needs time, not an
+    # operator, so it must not open a GlitchTip issue; health still says 503.
+    watcher, provider, worker, clock = _catching_up_worker()
+
+    with _CapturedEvents() as sentry, caplog.at_level(logging.WARNING), watcher_scope("BSC"):
+        for _ in range(6):
+            await _scan_after(worker, watcher, provider, clock, 10)
+
+    stall_logs = [r for r in caplog.records if "is stalled" in r.getMessage()]
+    assert stall_logs, "the stall is still logged"
+    assert all(r.levelno == logging.WARNING and r.exc_info is None for r in stall_logs)
+    assert len(stall_logs) == 1  # throttled like the error
+    assert sentry.stalled() == []
+    status = worker.status()[0]
+    assert status["status"] == "stalled"
+    assert status["catching_up"] is True
+
+
+async def test_watcher_that_stops_catching_up_alerts_at_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The warnings while catching up must not start the error's cooldown.
+    watcher, provider, worker, clock = _catching_up_worker()
+
+    with _CapturedEvents() as sentry, caplog.at_level(logging.WARNING), watcher_scope("BSC"):
+        for _ in range(6):
+            await _scan_after(worker, watcher, provider, clock, 10)
+        assert sentry.stalled() == []
+        provider.error = TransientRpcError("BSC RPC HTTP 503 from rpc.example")
+        await _scan_after(worker, watcher, provider, clock, 10)
+
+    errors = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "is stalled" in r.getMessage()
+    ]
+    assert len(errors) == 1
+    assert "not catching up" in errors[0]
+    events = sentry.stalled()
+    assert len(events) == 1
+    assert events[0]["fingerprint"] == ["watcher-stalled", "BSC"]
+    assert events[0]["tags"]["catching_up"] == "False"
+    assert worker.status()[0]["catching_up"] is False
+
+
+async def test_watcher_whose_lag_grows_without_failures_is_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    watcher, provider, worker, clock = _catching_up_worker()
+    provider.max_blocks_per_scan = 5  # scans fine but slower than the chain
+
+    with _CapturedEvents() as sentry, caplog.at_level(logging.WARNING), watcher_scope("BSC"):
+        for _ in range(3):
+            await _scan_after(worker, watcher, provider, clock, 10)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "not catching up" in errors[0].getMessage()
+    assert len(sentry.stalled()) == 1
+    assert worker.status()[0]["consecutive_failures"] == 0
+
+
+async def test_first_scan_after_a_restart_behind_the_chain_does_not_alert(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # One scan gives no lag trend yet; the next follows at once while behind.
+    watcher, provider, worker, clock = _catching_up_worker()
+
+    with _CapturedEvents() as sentry, caplog.at_level(logging.WARNING), watcher_scope("BSC"):
+        delay = await worker._run_scan(watcher)
+
+    assert delay == 0
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert any("lag trend not known yet" in m for m in caplog.messages)
+    assert sentry.stalled() == []

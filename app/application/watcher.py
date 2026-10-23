@@ -458,40 +458,23 @@ class WatcherWorker:
         network = state.network
         behind = state.behind_seconds(self._clock())
         fingerprint = f"stalled:{network.value}"
+        # Throttled apart from the error, so a watcher that stops catching up
+        # alerts at once instead of after a cooldown its warnings started.
+        catching_up_key = f"stalled-catching-up:{network.value}"
         if behind >= self.stall_alert_seconds:
             self._stalled.add(network)
-            if self._should_log(fingerprint):
-                change = state.lag_change_per_minute()
-                progress = (
-                    f"catching up, lag shrinking {-round(change or 0)} blocks/min"
-                    if state.catching_up
-                    else "not catching up"
-                )
-                with alert_scope(
-                    "watcher-stalled",
-                    network.value,
-                    tags={
-                        "catching_up": state.catching_up,
-                        "last_error_type": state.last_error_type or "none",
-                    },
-                    extra={**self._alert_numbers(state), "behind_seconds": round(behind)},
-                ):
-                    logging.error(
-                        "Blockchain watcher for %s is stalled: cursor %s, head %s, "
-                        "lag %s blocks, newest scanned block is %ss old, "
-                        "%s consecutive failures (last error: %s); %s",
-                        network.value,
-                        state.cursor,
-                        state.head,
-                        state.lag_blocks,
-                        round(behind),
-                        state.consecutive_failures,
-                        state.last_error_type or "none",
-                        progress,
-                    )
+            if self._stall_is_catching_up(state):
+                # Behind, but shrinking its lag on its own: it needs time, not
+                # an operator. A WARNING, so no GlitchTip event; /health/watchers
+                # still answers 503 with catching_up=true.
+                if self._should_log(catching_up_key):
+                    self._log_stall(state, behind, logging.WARNING)
+            elif self._should_log(fingerprint):
+                self._log_stall(state, behind, logging.ERROR)
         elif network in self._stalled:
             self._stalled.discard(network)
             self._last_error_log_at.pop(fingerprint, None)
+            self._last_error_log_at.pop(catching_up_key, None)
             with alert_scope(
                 "watcher-recovered", network.value, extra=self._alert_numbers(state)
             ):
@@ -502,6 +485,57 @@ class WatcherWorker:
                     state.head,
                     state.lag_blocks,
                 )
+
+    @staticmethod
+    def _stall_is_catching_up(state: WatcherState) -> bool:
+        """
+        Catching up, or scanning fine through a backlog whose trend is unknown.
+
+        The trend needs two scans. Right after a restart behind the chain the
+        first scan has none yet and the next one follows at once (no sleep
+        while behind), so holding the alert for that one scan avoids a false
+        error on every deploy made while a watcher is behind.
+        """
+        if state.catching_up:
+            return True
+        return (
+            state.has_backlog
+            and state.consecutive_failures == 0
+            and state.lag_change_per_minute() is None
+        )
+
+    def _log_stall(self, state: WatcherState, behind: float, level: int) -> None:
+        catching_up = level < logging.ERROR
+        change = state.lag_change_per_minute()
+        if not catching_up:
+            progress = "not catching up"
+        elif change is None:
+            progress = "catching up, lag trend not known yet"
+        else:
+            progress = f"catching up, lag shrinking {-round(change)} blocks/min"
+        with alert_scope(
+            "watcher-stalled",
+            state.network.value,
+            tags={
+                "catching_up": catching_up,
+                "last_error_type": state.last_error_type or "none",
+            },
+            extra={**self._alert_numbers(state), "behind_seconds": round(behind)},
+        ):
+            logging.log(
+                level,
+                "Blockchain watcher for %s is stalled: cursor %s, head %s, "
+                "lag %s blocks, newest scanned block is %ss old, "
+                "%s consecutive failures (last error: %s); %s",
+                state.network.value,
+                state.cursor,
+                state.head,
+                state.lag_blocks,
+                round(behind),
+                state.consecutive_failures,
+                state.last_error_type or "none",
+                progress,
+            )
 
     async def _handle_stale_cursor(
         self, watcher: TransactionWatcher, exc: CursorStaleError
