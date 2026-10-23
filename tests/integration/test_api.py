@@ -188,3 +188,33 @@ async def test_quote_rejects_unsupported_currency(
         )
 
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize(("state", "code"), [("ok", 200), ("stalled", 503)])
+async def test_watcher_health_reports_lag_without_touching_readiness(
+    state: str, code: int
+) -> None:
+    service = PaymentService(
+        repository=InMemoryPaymentRepository(),
+        providers={Network.TRON: StaticProvider(Network.TRON, confirmations=20)},
+        events=InMemoryEventPublisher(),
+        payment_base_url="https://gateway.example/pay",
+    )
+    watchers = [
+        {"network": "BSC", "status": state, "cursor": 10, "head": 40, "lag_blocks": 30},
+        {"network": "TRON", "status": "ok", "cursor": 5, "head": 6, "lag_blocks": 1},
+    ]
+    app = create_app(
+        payment_service=service,
+        api_keys={"test-key": uuid4()},
+        rate_service=_rate_service(),
+        watcher_status=lambda: watchers,
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/api/crypto/v1/health/watchers")
+
+    assert response.status_code == code
+    assert response.json()["status"] == state
+    assert response.json()["watchers"][0]["lag_blocks"] == 30

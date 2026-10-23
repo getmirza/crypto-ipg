@@ -24,6 +24,24 @@ class SentryEventBudget:
             return True
 
 
+def event_fingerprint(event: Event) -> str:
+    exception = event.get("exception")
+    if isinstance(exception, dict):
+        values = exception.get("values")
+        if isinstance(values, list) and values and isinstance(values[0], dict):
+            first = values[0]
+            return f"{first.get('type', 'unknown')}:{first.get('value', '')}"
+    # Events from logging.error() carry no top-level "message", only a
+    # logentry. Without it every such event shared one "unknown" budget, so a
+    # watcher stall alert could be dropped because another error was sent.
+    logentry = event.get("logentry")
+    template = logentry.get("message") if isinstance(logentry, dict) else None
+    message = template or event.get("message") or "unknown"
+    tags = event.get("tags")
+    network = tags.get("network", "") if isinstance(tags, dict) else ""
+    return f"{event.get('logger', '')}:{message}:{network}"
+
+
 def configure_sentry_event_budget(cooldown_seconds: float) -> None:
     from sentry_sdk.scope import add_global_event_processor
 
@@ -31,16 +49,6 @@ def configure_sentry_event_budget(cooldown_seconds: float) -> None:
 
     def process_event(event: Event, hint: Hint) -> Event | None:
         del hint
-        exception = event.get("exception")
-        if isinstance(exception, dict):
-            values = exception.get("values")
-            if isinstance(values, list) and values and isinstance(values[0], dict):
-                first = values[0]
-                fingerprint = f"{first.get('type', 'unknown')}:{first.get('value', '')}"
-            else:
-                fingerprint = str(event.get("message", "unknown"))
-        else:
-            fingerprint = str(event.get("message", "unknown"))
-        return event if budget.should_send(fingerprint) else None
+        return event if budget.should_send(event_fingerprint(event)) else None
 
     add_global_event_processor(process_event)

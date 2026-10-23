@@ -5,6 +5,7 @@ from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from fastapi_mongo_base.core import app_factory
 from fastapi_mongo_base.monitoring.sentry import setup_sentry
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, PlainSerializer
@@ -15,6 +16,7 @@ from app.config import Settings
 from app.domain.payment import BlockchainTransaction, Network, PaymentIntent
 from app.infrastructure.markets import HttpMarketFeed
 from app.monitoring.sentry_budget import configure_sentry_event_budget
+from app.monitoring.sentry_scrub import configure_sentry_secret_scrubber
 from app.tracing import install_tracing
 
 DecStr = Annotated[
@@ -147,11 +149,21 @@ def create_app(
     worker: Callable[[], object] | None = None,
     init_functions: list[Callable[[], object]] | None = None,
     rate_service: RateService | None = None,
+    watcher_status: Callable[[], list[dict[str, object]]] | None = None,
 ) -> FastAPI:
     active_settings = settings or Settings()
     # fmb 1.8.4 exposes setup_sentry but does not invoke it from create_app.
     if setup_sentry(active_settings):
         configure_sentry_event_budget(active_settings.sentry_error_cooldown_seconds)
+        configure_sentry_secret_scrubber(
+            (
+                *active_settings.ethereum_rpc_urls,
+                *active_settings.bsc_rpc_urls,
+                *active_settings.polygon_rpc_urls,
+                *active_settings.tron_rpc_urls,
+            ),
+            extra=(active_settings.tron_api_key,),
+        )
         print(
             f"[crypto-ipg] Sentry initialized "
             f"(environment={active_settings.sentry_environment}, "
@@ -178,6 +190,22 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid API key"
             )
         return merchant_id
+
+    if watcher_status is not None:
+        status_source = watcher_status
+
+        # Separate from /ready on purpose: the compose healthcheck must not
+        # pull the API out of rotation because one chain's RPC is behind.
+        @router.get("/health/watchers")
+        async def watcher_health() -> JSONResponse:
+            watchers = status_source()
+            stalled = any(item.get("status") == "stalled" for item in watchers)
+            return JSONResponse(
+                status_code=(
+                    status.HTTP_503_SERVICE_UNAVAILABLE if stalled else status.HTTP_200_OK
+                ),
+                content={"status": "stalled" if stalled else "ok", "watchers": watchers},
+            )
 
     @router.get("/rates", response_model=RateBookResponse)
     async def get_rates() -> RateBookResponse:

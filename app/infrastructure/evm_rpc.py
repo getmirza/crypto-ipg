@@ -1,23 +1,39 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, NoReturn, TypeVar
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
 from app.domain.payment import BlockchainTransaction, Network
+from app.infrastructure.rpc_endpoints import RpcEndpointPool
 from app.infrastructure.rpc_errors import (
-    CursorStaleError,
+    EndpointMisconfiguredError,
+    HistoryUnavailableError,
+    NodeBehindError,
+    RpcError,
+    RpcResponseError,
     TransientRpcError,
-    is_cursor_stale_message,
+    endpoint_label,
+    is_history_unavailable_message,
+    is_node_behind_message,
     is_transient_http_status,
     is_transient_rpc_message,
 )
 
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+# A block number no backend has reached yet, used to check that an endpoint
+# refuses log queries past its head instead of answering them partially.
+_PROBE_BLOCKS_PAST_HEAD = 1_000
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,17 +47,28 @@ class EvmRpcGateway:
         self,
         *,
         network: Network,
-        rpc_url: str,
+        rpc_url: str | Sequence[str],
         tokens: dict[str, TokenContract],
         native_currency: str,
         client: httpx.AsyncClient | None = None,
         max_blocks_per_scan: int = 100,
         head_safety_blocks: int = 12,
+        history_unavailable_after_blocks: int = 1000,
+        log_retry_delays: Sequence[float] = (0.5, 1.0),
+        failover_cooldown_seconds: float = 60.0,
+        chain_id: int | None = None,
     ) -> None:
         if network not in {Network.ETHEREUM, Network.BSC, Network.POLYGON}:
             raise ValueError("EVM gateway requires an EVM network")
         self.network = network
-        self.rpc_url = rpc_url
+        # When set, every endpoint is checked once before first use: it must
+        # serve this chain and refuse eth_getLogs ranges past its head.
+        self.chain_id = chain_id
+        self._verified_endpoints: set[str] = set()
+        self._unusable_endpoints: dict[str, str] = {}
+        self.endpoints = RpcEndpointPool(
+            rpc_url, name=network.value, cooldown_seconds=failover_cooldown_seconds
+        )
         if head_safety_blocks < 0:
             raise ValueError("head_safety_blocks must be non-negative")
         self.tokens = {
@@ -52,58 +79,197 @@ class EvmRpcGateway:
         self.client = client or httpx.AsyncClient(timeout=20)
         self.max_blocks_per_scan = max_blocks_per_scan
         self.head_safety_blocks = head_safety_blocks
+        self.history_unavailable_after_blocks = history_unavailable_after_blocks
+        self.log_retry_delays = tuple(log_retry_delays)
         self.last_scanned_block: int | None = None
+        self.last_scanned_block_time: datetime | None = None
+        self.last_head_block: int | None = None
 
-    async def _rpc(self, method: str, params: list[Any]) -> Any:
+    @property
+    def rpc_url(self) -> str:
+        return self.endpoints.primary
+
+    @property
+    def last_rpc_endpoint(self) -> str | None:
+        return self.endpoints.last_endpoint
+
+    async def _rpc(self, url: str, method: str, params: list[Any]) -> Any:
+        host = endpoint_label(url)
         try:
             response = await self.client.post(
-                self.rpc_url,
+                url,
                 json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code
+            message = f"{self.network.value} RPC HTTP {status_code} from {host} ({method})"
+            # Not chained: httpx puts the full URL, which can hold an API key,
+            # in its message.
             if is_transient_http_status(status_code):
-                raise TransientRpcError(
-                    f"{self.network.value} RPC HTTP {status_code}"
-                ) from exc
-            raise
+                raise TransientRpcError(message) from None
+            raise RpcResponseError(message) from None
         except httpx.RequestError as exc:
+            # str() of timeouts is empty, so the class name carries the cause.
             raise TransientRpcError(
-                f"{self.network.value} RPC request failed: {exc}"
+                f"{self.network.value} RPC request failed ({host}, {method}): "
+                f"{type(exc).__name__}: {exc}"
             ) from exc
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise TransientRpcError(
+                f"{self.network.value} RPC {host} returned a non-JSON response ({method})"
+            ) from exc
         error = payload.get("error")
         if error:
-            message = f"{self.network.value} RPC error: {error}"
-            if is_cursor_stale_message(str(error)):
-                raise CursorStaleError(message)
-            if is_transient_rpc_message(str(error)):
+            text = str(error)
+            message = f"{self.network.value} RPC error from {host} ({method}): {error}"
+            if is_history_unavailable_message(text):
+                raise HistoryUnavailableError(message)
+            if is_node_behind_message(text, method=method):
+                raise NodeBehindError(message)
+            if is_transient_rpc_message(text):
                 raise TransientRpcError(message)
-            raise RuntimeError(message)
+            raise RpcResponseError(message)
         return payload.get("result")
 
+    async def _call(self, operation: Callable[[str], Awaitable[T]]) -> T:
+        async def verified(url: str) -> T:
+            await self._verify_endpoint(url)
+            return await operation(url)
+
+        return await self.endpoints.call(verified)
+
+    async def _verify_endpoint(self, url: str) -> None:
+        """
+        Refuse an endpoint that would scan the wrong chain or drop logs.
+
+        A fallback on another chain would scan "successfully" and move the
+        cursor. An endpoint that answers eth_getLogs for blocks past its head
+        (dRPC does) returns a partial answer whenever its backend lags, so
+        transfers in the missing blocks would be skipped for good.
+        """
+        if self.chain_id is None or url in self._verified_endpoints:
+            return
+        if url in self._unusable_endpoints:
+            raise EndpointMisconfiguredError(self._unusable_endpoints[url])
+        host = endpoint_label(url)
+        raw_chain_id = await self._rpc(url, "eth_chainId", [])
+        try:
+            reported = int(str(raw_chain_id), 16)
+        except ValueError:
+            raise TransientRpcError(
+                f"{self.network.value} RPC {host} returned no chain id"
+            ) from None
+        if reported != self.chain_id:
+            self._reject_endpoint(
+                url,
+                f"{self.network.value} RPC {host} reports chain id {reported}, "
+                f"expected {self.chain_id}",
+            )
+        if self.tokens:
+            probe = hex(await self._latest_block_on(url) + _PROBE_BLOCKS_PAST_HEAD)
+            try:
+                answer = await self._rpc(
+                    url,
+                    "eth_getLogs",
+                    [{
+                        "fromBlock": probe,
+                        "toBlock": probe,
+                        "address": [token.address for token in self.tokens.values()],
+                        "topics": [TRANSFER_TOPIC],
+                    }],
+                )
+            except NodeBehindError:
+                pass  # refuses ranges past its head, as it must
+            except TransientRpcError:
+                raise  # rate limited or down: decide on a later call
+            except RpcError:
+                pass  # any other refusal also means it does not answer partially
+            else:
+                # A list (even empty) is an answer for blocks it does not have.
+                # Anything else is rejected by the log checks of every scan.
+                if isinstance(answer, list):
+                    self._reject_endpoint(
+                        url,
+                        f"{self.network.value} RPC {host} answered eth_getLogs for block "
+                        f"{int(probe, 16)}, past its head, with {len(answer)} logs instead "
+                        "of an error; a lagging backend there would silently drop transfers",
+                    )
+        self._verified_endpoints.add(url)
+
+    def _reject_endpoint(self, url: str, reason: str) -> NoReturn:
+        message = f"{reason}; not using this endpoint"
+        self._unusable_endpoints[url] = message
+        logging.error("%s", message)
+        raise EndpointMisconfiguredError(message)
+
+    async def _latest_block_on(self, url: str) -> int:
+        return int(await self._rpc(url, "eth_blockNumber", []), 16)
+
     async def latest_block(self) -> int:
-        return int(await self._rpc("eth_blockNumber", []), 16)
+        return await self._call(self._latest_block_on)
 
     async def scan(
         self, network: Network, after_block: int | None
     ) -> list[BlockchainTransaction]:
         if network is not self.network:
             raise ValueError("network does not match gateway")
-        latest = await self.latest_block()
+
+        async def scan_on(url: str) -> list[BlockchainTransaction]:
+            return await self._scan_on(url, after_block)
+
+        return await self._call(scan_on)
+
+    async def _scan_on(
+        self, url: str, after_block: int | None
+    ) -> list[BlockchainTransaction]:
+        latest = await self._latest_block_on(url)
+        self.last_head_block = latest
         safe_latest = max(0, latest - self.head_safety_blocks)
         start = safe_latest if after_block is None else after_block + 1
         end = min(safe_latest, start + self.max_blocks_per_scan - 1)
         if start > end:
             self.last_scanned_block = after_block
             return []
+        return await self._scan_range(url, after_block, start, end, latest)
+
+    def _raise_missing_block(self, url: str, block_number: int, latest: int) -> NoReturn:
+        # The same endpoint just reported a head past this block, so a null
+        # here is a lagging or pruned backend, not the end of the chain.
+        # Returning [] would freeze the cursor silently. Only a missing block
+        # means pruned history: a lagging eth_getLogs during a normal catch-up
+        # stays NodeBehindError however far behind the cursor is.
+        host = endpoint_label(url)
+        behind = latest - block_number
+        if behind > self.history_unavailable_after_blocks:
+            raise HistoryUnavailableError(
+                f"{self.network.value} RPC {host} cannot serve block {block_number}, "
+                f"{behind} blocks behind head {latest}: it returned no block"
+            )
+        raise NodeBehindError(
+            f"{self.network.value} RPC {host} returned no block {block_number} "
+            f"although it reported head {latest}"
+        )
+
+    async def _scan_range(
+        self,
+        url: str,
+        after_block: int | None,
+        start: int,
+        end: int,
+        latest: int,
+    ) -> list[BlockchainTransaction]:
         blocks: dict[int, dict[str, Any]] = {}
         transactions: list[BlockchainTransaction] = []
         last_processed = after_block
+        last_block_time: datetime | None = None
         for block_number in range(start, end + 1):
-            block = await self._rpc("eth_getBlockByNumber", [hex(block_number), True])
+            block = await self._rpc(url, "eth_getBlockByNumber", [hex(block_number), True])
             if block is None:
+                if block_number == start:
+                    self._raise_missing_block(url, block_number, latest)
                 break
             blocks[block_number] = block
             observed_at = datetime.fromtimestamp(int(block["timestamp"], 16), UTC)
@@ -124,18 +290,9 @@ class EvmRpcGateway:
                     )
                 )
             last_processed = block_number
+            last_block_time = observed_at
         if self.tokens and last_processed is not None and last_processed >= start:
-            logs = await self._rpc(
-                "eth_getLogs",
-                [
-                    {
-                        "fromBlock": hex(start),
-                        "toBlock": hex(last_processed),
-                        "address": [token.address for token in self.tokens.values()],
-                        "topics": [TRANSFER_TOPIC],
-                    }
-                ],
-            )
+            logs = await self._get_logs(url, start, last_processed, latest, blocks)
             contracts = {token.address: (symbol, token) for symbol, token in self.tokens.items()}
             for log in logs:
                 contract_data = contracts.get(log["address"].lower())
@@ -146,11 +303,7 @@ class EvmRpcGateway:
                 if raw_amount <= 0:
                     continue
                 block_number = int(log["blockNumber"], 16)
-                block = blocks.get(block_number)
-                if block is None:
-                    block = await self._rpc(
-                        "eth_getBlockByNumber", [hex(block_number), False]
-                    )
+                block = blocks[block_number]
                 sender = "0x" + log["topics"][1][-40:]
                 receiver = "0x" + log["topics"][2][-40:]
                 transactions.append(
@@ -168,19 +321,86 @@ class EvmRpcGateway:
                     )
                 )
         self.last_scanned_block = last_processed
+        if last_block_time is not None:
+            self.last_scanned_block_time = last_block_time
         return transactions
 
+    async def _get_logs(
+        self,
+        url: str,
+        start: int,
+        end: int,
+        latest: int,
+        blocks: dict[int, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """
+        Fetch token logs for blocks already fetched, retrying a lagging backend.
+
+        Our range never passes the head the endpoint reported, so a range or
+        unknown-block error means the load balancer routed this call to a
+        backend that is behind. Each retry is balanced again.
+        """
+        query = {
+            "fromBlock": hex(start),
+            "toBlock": hex(end),
+            "address": [token.address for token in self.tokens.values()],
+            "topics": [TRANSFER_TOPIC],
+        }
+        delays = list(self.log_retry_delays)
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                logs = await self._rpc(url, "eth_getLogs", [query])
+                self._check_logs_match_blocks(url, logs, blocks)
+                return list(logs)
+            except NodeBehindError as exc:
+                if not delays:
+                    raise NodeBehindError(
+                        f"{exc} [eth_getLogs {start}..{end}, head {latest}, "
+                        f"{attempts} attempts]"
+                    ) from exc
+                await asyncio.sleep(delays.pop(0))
+
+    def _check_logs_match_blocks(
+        self, url: str, logs: Any, blocks: dict[int, dict[str, Any]]
+    ) -> None:
+        host = endpoint_label(url)
+        if not isinstance(logs, list):
+            raise NodeBehindError(f"{self.network.value} RPC {host} returned no log list")
+        for log in logs:
+            block_number = int(log["blockNumber"], 16)
+            block = blocks.get(block_number)
+            log_hash = str(log.get("blockHash") or "").lower()
+            block_hash = str((block or {}).get("hash") or "").lower()
+            if block is None or (log_hash and block_hash and log_hash != block_hash):
+                # Logs from another fork or outside the fetched blocks: the
+                # backends disagree, so nothing from this answer is trusted.
+                raise NodeBehindError(
+                    f"{self.network.value} RPC {host} returned a log for block "
+                    f"{block_number} that does not match the fetched block"
+                )
+
     async def confirmations(self, network: Network, tx_hash: str) -> int:
-        transaction = await self._rpc("eth_getTransactionByHash", [tx_hash])
-        if not transaction or transaction.get("blockNumber") is None:
-            return 0
-        return await self.latest_block() - int(transaction["blockNumber"], 16) + 1
+        async def confirmations_on(url: str) -> int:
+            transaction = await self._rpc(url, "eth_getTransactionByHash", [tx_hash])
+            if not transaction or transaction.get("blockNumber") is None:
+                return 0
+            latest = await self._latest_block_on(url)
+            # A lagging backend can report a head below the transaction block.
+            return max(0, latest - int(transaction["blockNumber"], 16) + 1)
+
+        return await self._call(confirmations_on)
 
     async def estimate_fee(
         self, network: Network, currency: str, amount: Decimal
     ) -> Decimal:
         del amount
-        gas_price = int(await self._rpc("eth_gasPrice", []), 16)
+
+        async def gas_price_on(url: str) -> int:
+            return int(await self._rpc(url, "eth_gasPrice", []), 16)
+
+        gas_price = await self._call(gas_price_on)
         gas = 65_000 if currency.upper() in self.tokens else 21_000
         return Decimal(gas_price * gas) / Decimal(10**18)
 
@@ -189,8 +409,20 @@ class EvmRpcGateway:
     ) -> bool:
         if network is not self.network:
             return False
-        receipt = await self._rpc("eth_getTransactionReceipt", [transaction.tx_hash])
-        return bool(receipt and int(receipt.get("status", "0x0"), 16) == 1)
+
+        async def receipt_on(url: str) -> dict[str, Any]:
+            receipt = await self._rpc(url, "eth_getTransactionReceipt", [transaction.tx_hash])
+            if not receipt:
+                # The transaction came from a block this provider served, so a
+                # missing receipt is a lagging backend, not a rejected transfer.
+                raise NodeBehindError(
+                    f"{self.network.value} RPC {endpoint_label(url)} has no receipt "
+                    f"for {transaction.tx_hash} (block {transaction.block_number})"
+                )
+            return dict(receipt)
+
+        receipt = await self._call(receipt_on)
+        return int(receipt.get("status", "0x0"), 16) == 1
 
     def _transaction(
         self,

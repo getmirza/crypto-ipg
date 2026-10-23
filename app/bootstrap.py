@@ -42,10 +42,13 @@ def build_app() -> object:
     allocator = MongoHDAddressAllocator(seed_source)
     ethereum_gateway = EvmRpcGateway(
         network=Network.ETHEREUM,
-        rpc_url=settings.ethereum_rpc_url,
+        rpc_url=settings.ethereum_rpc_urls,
+        chain_id=1,
         native_currency="ETH",
         head_safety_blocks=settings.watcher_head_safety_blocks,
         max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
+        history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
+        failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={
             "USDT": TokenContract(
                 "0xdAC17F958D2ee523a2206206994597C13D831ec7", 6
@@ -57,10 +60,13 @@ def build_app() -> object:
     )
     bsc_gateway = EvmRpcGateway(
         network=Network.BSC,
-        rpc_url=settings.bsc_rpc_url,
+        rpc_url=settings.bsc_rpc_urls,
+        chain_id=56,
         native_currency="BNB",
         head_safety_blocks=settings.watcher_head_safety_blocks,
         max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
+        history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
+        failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={
             "USDT": TokenContract(
                 "0x55d398326f99059fF775485246999027B3197955", 18
@@ -69,10 +75,13 @@ def build_app() -> object:
     )
     polygon_gateway = EvmRpcGateway(
         network=Network.POLYGON,
-        rpc_url=settings.polygon_rpc_url,
+        rpc_url=settings.polygon_rpc_urls,
+        chain_id=137,
         native_currency="POL",
         head_safety_blocks=settings.watcher_head_safety_blocks,
         max_blocks_per_scan=settings.watcher_max_blocks_per_scan,
+        history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
+        failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={
             "USDT": TokenContract(
                 "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6
@@ -83,8 +92,10 @@ def build_app() -> object:
         },
     )
     tron_gateway = TronRpcGateway(
-        rpc_url=settings.tron_rpc_url,
+        rpc_url=settings.tron_rpc_urls,
         api_key=settings.tron_api_key,
+        history_unavailable_after_blocks=settings.watcher_history_unavailable_blocks,
+        failover_cooldown_seconds=settings.watcher_rpc_failover_cooldown_seconds,
         tokens={
             "USDT": TronTokenContract("TXLAQ63Xg1NAzckPwKHvzw7CSEmLMEqcdj", 6)
         },
@@ -107,7 +118,12 @@ def build_app() -> object:
     cursor_repository = MongoChainCursorRepository()
     worker = WatcherWorker(
         [
-            TransactionWatcher(service, provider, cursor_repository)
+            TransactionWatcher(
+                service,
+                provider,
+                cursor_repository,
+                expire_payments=settings.payment_expiry_enabled,
+            )
             for provider in providers.values()
         ],
         interval_seconds=settings.watcher_interval_seconds,
@@ -116,6 +132,7 @@ def build_app() -> object:
         backoff_max_seconds=settings.watcher_backoff_max_seconds,
         cursor_reorg_safety_blocks=settings.watcher_cursor_reorg_safety_blocks,
         error_log_cooldown_seconds=settings.watcher_error_log_cooldown_seconds,
+        stall_alert_seconds=settings.watcher_stall_alert_seconds,
     )
     return create_app(
         payment_service=service,
@@ -123,6 +140,7 @@ def build_app() -> object:
         simulation_enabled=settings.simulation_enabled,
         settings=settings,
         worker=worker.run,
+        watcher_status=worker.status,
         init_functions=[seed_source.get_mnemonic],
     )
 

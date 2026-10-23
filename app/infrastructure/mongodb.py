@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -307,10 +308,46 @@ class MongoPaymentRepository:
     ) -> PaymentIntent | None:
         document = await PaymentDocument.find_one({
             "network": network.value,
-            "wallet_address": {"$regex": f"^{address}$", "$options": "i"},
+            "wallet_address": {"$regex": f"^{re.escape(address)}$", "$options": "i"},
             "status": PaymentStatus.WAITING_PAYMENT.value,
         })
         return self._to_domain(document)
+
+    async def find_by_target(
+        self, network: Network, address: str
+    ) -> PaymentIntent | None:
+        # (network, wallet_address) is unique, so at most one intent matches.
+        document = await PaymentDocument.find_one({
+            "network": network.value,
+            "wallet_address": {"$regex": f"^{re.escape(address)}$", "$options": "i"},
+        })
+        return self._to_domain(document)
+
+    async def find_expirable(
+        self, before: datetime, *, network: Network | None = None, limit: int = 100
+    ) -> list[PaymentIntent]:
+        query: dict[str, Any] = {
+            "status": {
+                "$in": [
+                    PaymentStatus.CREATED.value,
+                    PaymentStatus.WAITING_PAYMENT.value,
+                ]
+            },
+            "expires_at": {"$lte": before},
+        }
+        if network is not None:
+            query["network"] = network.value
+        documents = (
+            await PaymentDocument.find(query)
+            .sort("+expires_at")
+            .limit(limit)
+            .to_list()
+        )
+        return [
+            payment
+            for document in documents
+            if (payment := self._to_domain(document)) is not None
+        ]
 
     async def find_by_transaction(
         self, network: Network, tx_hash: str

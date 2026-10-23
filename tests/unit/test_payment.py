@@ -102,3 +102,15 @@ def test_expired_payment_cannot_accept_a_transaction() -> None:
 
     with pytest.raises(InvalidPaymentTransition):
         subject.detect_transaction(transaction(), required_confirmations=20)
+
+
+def test_lower_confirmation_reading_is_ignored_not_an_error() -> None:
+    subject = payment()
+    subject.detect_transaction(transaction(confirmations=10), required_confirmations=20)
+
+    assert subject.update_confirmations(4, required_confirmations=20) is False
+    assert subject.transaction is not None
+    assert subject.transaction.confirmations == 10
+    assert subject.status is PaymentStatus.CONFIRMING
+    assert subject.update_confirmations(20, required_confirmations=20) is True
+    assert subject.status is PaymentStatus.PAID
