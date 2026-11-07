@@ -6,7 +6,7 @@ import pytest
 from app.infrastructure.markets import HttpMarketFeed, RawMarketQuotes
 
 
-def _response(payload: dict[str, object], status_code: int = 200) -> MagicMock:
+def _response(payload: object, status_code: int = 200) -> MagicMock:
     response = MagicMock()
     response.status_code = status_code
     response.json.return_value = payload
@@ -18,90 +18,104 @@ def _response(payload: dict[str, object], status_code: int = 200) -> MagicMock:
     return response
 
 
-@pytest.mark.asyncio
-async def test_http_feed_reads_nobitex_toman_and_binance_usdt() -> None:
-    captured: list[str] = []
+# Real response shapes seen on 2026-11-07 (prices trimmed).
+NOBITEX_STATS = {  # rials
+    "status": "ok",
+    "stats": {"usdt-rls": {"bestSell": "2700000", "bestBuy": "2696520", "latest": "2698000"}},
+}
+WALLEX_DEPTH = {  # toman
+    "result": {
+        "ask": [{"price": 268800, "quantity": 3.4}],
+        "bid": [{"price": 268600, "quantity": 10}],
+    }
+}
+TABDEAL_DEPTH = {  # toman
+    "asks": [["269400.0000000000000000", "30.29"]],
+    "bids": [["269200.0000000000000000", "11.0"]],
+}
+EXIR_TICKER = {"symbol": "usdt-irt", "last": 268936}  # toman
+BINANCE = {"BNBUSDT": "601.25", "ETHUSDT": "4001.5", "TRXUSDT": "0.21", "POLUSDT": "0.49"}
 
-    class FakeClient:
-        async def __aenter__(self) -> object:
-            return self
 
-        async def __aexit__(self, *args: object) -> None:
-            return None
+class FakeClient:
+    """Answers by host; hosts in `down` fail like an unreachable exchange."""
 
-        async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
-            captured.append(url)
-            if "nobitex" in url:
-                return _response({"lastTradePrice": "1234567"})
+    def __init__(self, down: frozenset[str] = frozenset()) -> None:
+        self.down = down
+        self.urls: list[str] = []
+
+    async def __aenter__(self) -> "FakeClient":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
+        self.urls.append(url)
+        for host in self.down:
+            if host in url:
+                raise httpx.ConnectError("unreachable")
+        if "nobitex" in url:
+            return _response(NOBITEX_STATS)
+        if "wallex" in url:
+            return _response(WALLEX_DEPTH)
+        if "tabdeal" in url:
+            return _response(TABDEAL_DEPTH)
+        if "exir" in url:
+            return _response(EXIR_TICKER)
+        if "binance" in url:
             symbol = (params or {}).get("symbol", "")
-            prices = {
-                "BNBUSDT": "601.25",
-                "ETHUSDT": "4001.5",
-                "TRXUSDT": "0.21",
-                "POLUSDT": "0.49",
-            }
-            return _response({"symbol": symbol, "price": prices[symbol]})
+            return _response({"symbol": symbol, "price": BINANCE[symbol]})
+        raise AssertionError(url)
 
-    with patch("app.infrastructure.markets.httpx.AsyncClient", return_value=FakeClient()):
-        feed = HttpMarketFeed()
-        quotes = await feed.fetch(("BNB", "ETH", "TRX", "POL"))
 
-    assert quotes == RawMarketQuotes(
-        usdt_irt=Decimal("1234567"),
-        asset_usdt={
-            "BNB": Decimal("601.25"),
-            "ETH": Decimal("4001.5"),
-            "TRX": Decimal("0.21"),
-            "POL": Decimal("0.49"),
-        },
-    )
-    assert any("nobitex" in url for url in captured)
+async def _fetch(client: FakeClient, assets: tuple[str, ...] = ()) -> RawMarketQuotes:
+    with patch("app.infrastructure.markets.httpx.AsyncClient", return_value=client):
+        return await HttpMarketFeed().fetch(assets)
 
 
 @pytest.mark.asyncio
-async def test_http_feed_falls_back_to_tetherland_when_nobitex_fails() -> None:
-    class FakeClient:
-        async def __aenter__(self) -> object:
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            return None
-
-        async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
-            del params
-            if "nobitex" in url:
-                raise RuntimeError("dns")
-            if "tetherland" in url:
-                return _response(
-                    {
-                        "status": 200,
-                        "data": {"currencies": {"USDT": {"price": 188150}}},
-                    }
-                )
-            raise AssertionError(url)
-
-    with patch("app.infrastructure.markets.httpx.AsyncClient", return_value=FakeClient()):
-        quotes = await HttpMarketFeed().fetch(())
-
-    assert quotes.usdt_irt == Decimal("188150")
+async def test_toman_rate_is_the_median_of_all_exchanges() -> None:
+    """Nobitex answers in rials and is divided by 10; the rest are toman."""
+    quotes = await _fetch(FakeClient())
+    # nobitex 269800, wallex mid 268700, tabdeal mid 269300, exir 268936
+    assert quotes.usdt_irt == Decimal("269118")
 
 
 @pytest.mark.asyncio
-async def test_http_feed_skips_binance_when_no_assets() -> None:
-    class FakeClient:
-        async def __aenter__(self) -> object:
-            return self
+async def test_toman_rate_survives_exchanges_that_are_down() -> None:
+    quotes = await _fetch(FakeClient(down=frozenset({"nobitex", "wallex"})))
+    # tabdeal mid 269300, exir 268936
+    assert quotes.usdt_irt == Decimal("269118")
 
-        async def __aexit__(self, *args: object) -> None:
-            return None
 
-        async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
-            del params
-            assert "nobitex" in url
-            return _response({"lastTradePrice": "1000"})
+@pytest.mark.asyncio
+async def test_one_exchange_is_enough() -> None:
+    quotes = await _fetch(FakeClient(down=frozenset({"nobitex", "wallex", "tabdeal"})))
+    assert quotes.usdt_irt == Decimal("268936")
 
-    with patch("app.infrastructure.markets.httpx.AsyncClient", return_value=FakeClient()):
-        quotes = await HttpMarketFeed().fetch(())
 
-    assert quotes.usdt_irt == Decimal("1000")
+@pytest.mark.asyncio
+async def test_no_exchange_answering_raises() -> None:
+    client = FakeClient(down=frozenset({"nobitex", "wallex", "tabdeal", "exir"}))
+    with pytest.raises(Exception):
+        await _fetch(client)
+
+
+@pytest.mark.asyncio
+async def test_crypto_prices_still_come_from_binance() -> None:
+    quotes = await _fetch(FakeClient(), ("BNB", "ETH", "TRX", "POL"))
+    assert quotes.asset_usdt == {
+        "BNB": Decimal("601.25"),
+        "ETH": Decimal("4001.5"),
+        "TRX": Decimal("0.21"),
+        "POL": Decimal("0.49"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_binance_skipped_when_no_assets() -> None:
+    client = FakeClient()
+    quotes = await _fetch(client)
     assert quotes.asset_usdt == {}
+    assert not any("binance" in url for url in client.urls)

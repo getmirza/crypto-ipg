@@ -128,11 +128,7 @@ def _rate_overrides(settings: Settings) -> dict[str, Decimal]:
 
 def _rate_service_from_settings(settings: Settings) -> RateService:
     return RateService(
-        HttpMarketFeed(
-            nobitex_url=settings.nobitex_orderbook_url,
-            tetherland_url=settings.tetherland_url,
-            binance_url=settings.binance_ticker_url,
-        ),
+        HttpMarketFeed(binance_url=settings.binance_ticker_url),
         coin_usd=settings.coin_usd,
         cache_seconds=settings.rate_cache_seconds,
         stale_after_seconds=settings.rate_stale_after_seconds,
