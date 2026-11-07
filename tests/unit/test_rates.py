@@ -60,7 +60,7 @@ async def test_book_exposes_usd_irr_and_crypto_pairs() -> None:
     assert pairs[("USDT", "USD")].rate == Decimal("1")
     assert pairs[("USD", "IRR")].rate == Decimal("10000000")
     assert pairs[("USD", "IRT")].rate == Decimal("1000000")
-    assert pairs[("USD", "IRR")].source == "nobitex"
+    assert pairs[("USD", "IRR")].source == "iran_exchanges"
     assert pairs[("BNB", "USD")].rate == Decimal("600")
     assert pairs[("BNB", "USD")].source == "binance"
 
@@ -88,7 +88,7 @@ async def test_quote_irr_to_usdt() -> None:
 
     assert quote.to_currency == "USDT"
     assert quote.amount_out == Decimal("2.00")
-    assert quote.source == "nobitex"
+    assert quote.source == "iran_exchanges"
 
 
 async def test_quote_irt_to_usdt_treats_toman_as_ten_rial() -> None:

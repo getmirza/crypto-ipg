@@ -141,14 +141,8 @@ class Settings(config.Settings):
     rate_stale_after_seconds: float = float(
         os.getenv("RATE_STALE_AFTER_SECONDS", "900")
     )
-    nobitex_orderbook_url: str = os.getenv(
-        "NOBITEX_ORDERBOOK_URL",
-        "https://api.nobitex.ir/v2/orderbook/USDTIRT",
-    )
-    tetherland_url: str = os.getenv(
-        "TETHERLAND_URL",
-        "https://api.tetherland.com/currencies",
-    )
+    # The toman sources live in app/infrastructure/markets.py (several
+    # exchanges, median of those that answer).
     binance_ticker_url: str = os.getenv(
         "BINANCE_TICKER_URL",
         "https://api.binance.com/api/v3/ticker/price",
