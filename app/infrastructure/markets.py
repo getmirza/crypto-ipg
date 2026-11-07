@@ -128,9 +128,7 @@ class HttpMarketFeed:
     ) -> RawMarketQuotes:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             usdt_irt = await self._usdt_irt_toman(client) if include_usdt_irt else Decimal("0")
-            prices = await asyncio.gather(
-                *(self._binance_usdt(client, asset) for asset in assets)
-            )
+            prices = await asyncio.gather(*(self._binance_usdt(client, asset) for asset in assets))
         return RawMarketQuotes(usdt_irt=usdt_irt, asset_usdt=dict(zip(assets, prices, strict=True)))
 
     async def _usdt_irt_toman(self, client: httpx.AsyncClient) -> Decimal:
