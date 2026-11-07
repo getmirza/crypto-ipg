@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from app.infrastructure.markets import HttpMarketFeed, RawMarketQuotes
+from app.infrastructure.markets import HttpMarketFeed, NoTomanRateError, RawMarketQuotes
 
 
 def _response(payload: object, status_code: int = 200) -> MagicMock:
@@ -98,7 +98,7 @@ async def test_one_exchange_is_enough() -> None:
 @pytest.mark.asyncio
 async def test_no_exchange_answering_raises() -> None:
     client = FakeClient(down=frozenset({"nobitex", "wallex", "tabdeal", "exir"}))
-    with pytest.raises(Exception):
+    with pytest.raises(NoTomanRateError):
         await _fetch(client)
 
 

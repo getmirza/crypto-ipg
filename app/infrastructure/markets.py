@@ -117,9 +117,7 @@ class HttpMarketFeed:
         self, assets: tuple[str, ...], *, include_usdt_irt: bool = True
     ) -> RawMarketQuotes:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            usdt_irt = (
-                await self._usdt_irt_toman(client) if include_usdt_irt else Decimal("0")
-            )
+            usdt_irt = await self._usdt_irt_toman(client) if include_usdt_irt else Decimal("0")
             asset_usdt: dict[str, Decimal] = {}
             for asset in assets:
                 asset_usdt[asset] = await self._binance_usdt(client, asset)
