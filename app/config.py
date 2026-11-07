@@ -143,7 +143,7 @@ class Settings(config.Settings):
     )
     nobitex_orderbook_url: str = os.getenv(
         "NOBITEX_ORDERBOOK_URL",
-        "https://api.nobitex.ir/v2/orderbook/USDTIRT",
+        "https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls",
     )
     tetherland_url: str = os.getenv(
         "TETHERLAND_URL",

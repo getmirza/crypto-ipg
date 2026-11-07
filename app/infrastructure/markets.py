@@ -6,7 +6,11 @@ import httpx
 
 from app.application.ports import RawMarketQuotes
 
-_DEFAULT_NOBITEX = "https://api.nobitex.ir/v2/orderbook/USDTIRT"
+# api.nobitex.ir was retired (NXDOMAIN) and apiv2's orderbook/trades answer 403
+# to this server, so read the public market stats instead (prices in rials).
+_DEFAULT_NOBITEX = (
+    "https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls"
+)
 _DEFAULT_TETHERLAND = "https://api.tetherland.com/currencies"
 _DEFAULT_BINANCE = "https://api.binance.com/api/v3/ticker/price"
 _BINANCE_SYMBOLS = {
@@ -53,7 +57,9 @@ class HttpMarketFeed:
         response = await client.get(self.nobitex_url)
         response.raise_for_status()
         payload = response.json()
-        return Decimal(str(payload["lastTradePrice"]))
+        latest_rls = Decimal(str(payload["stats"]["usdt-rls"]["latest"]))
+        # The feed contract is toman per USDT; Nobitex stats quote rials.
+        return latest_rls / 10
 
     async def _tetherland_usdt_irt(self, client: httpx.AsyncClient) -> Decimal:
         response = await client.get(self.tetherland_url)

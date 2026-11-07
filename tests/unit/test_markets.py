@@ -18,6 +18,30 @@ def _response(payload: dict[str, object], status_code: int = 200) -> MagicMock:
     return response
 
 
+def _nobitex_stats(latest_rls: str) -> dict[str, object]:
+    """Shape of apiv2.nobitex.ir/market/stats (prices are in rials)."""
+    return {
+        "status": "ok",
+        "stats": {
+            "usdt-rls": {
+                "isClosed": False,
+                "bestSell": latest_rls,
+                "bestBuy": latest_rls,
+                "latest": latest_rls,
+            }
+        },
+    }
+
+
+def test_default_nobitex_url_is_the_live_market_stats_endpoint() -> None:
+    # api.nobitex.ir no longer resolves (NXDOMAIN) and apiv2's orderbook answers
+    # 403 to this server; only market/stats on apiv2 works (SHOP-I).
+    url = HttpMarketFeed().nobitex_url
+    assert url.startswith("https://apiv2.nobitex.ir/market/stats")
+    assert "srcCurrency=usdt" in url
+    assert "dstCurrency=rls" in url
+
+
 @pytest.mark.asyncio
 async def test_http_feed_reads_nobitex_toman_and_binance_usdt() -> None:
     captured: list[str] = []
@@ -32,7 +56,7 @@ async def test_http_feed_reads_nobitex_toman_and_binance_usdt() -> None:
         async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
             captured.append(url)
             if "nobitex" in url:
-                return _response({"lastTradePrice": "1234567"})
+                return _response(_nobitex_stats("12345670"))
             symbol = (params or {}).get("symbol", "")
             prices = {
                 "BNBUSDT": "601.25",
@@ -98,7 +122,7 @@ async def test_http_feed_skips_binance_when_no_assets() -> None:
         async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
             del params
             assert "nobitex" in url
-            return _response({"lastTradePrice": "1000"})
+            return _response(_nobitex_stats("10000"))
 
     with patch("app.infrastructure.markets.httpx.AsyncClient", return_value=FakeClient()):
         quotes = await HttpMarketFeed().fetch(())
