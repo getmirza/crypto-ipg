@@ -98,7 +98,15 @@ DEFAULT_TOMAN_SOURCES = (
 
 
 class NoTomanRateError(RuntimeError):
-    """No exchange returned a usable USDT price."""
+    """Not enough exchanges agreed on a USDT price."""
+
+
+# Exchanges that agree within this share of the median are trusted. At least
+# MIN_AGREEING must agree, so one exchange reporting in the wrong unit (rial
+# vs toman, x10) or a broken order book can never set the price alone.
+AGREEMENT_SHARE = Decimal("0.03")
+MIN_AGREEING = 2
+SOURCE_TIMEOUT_SECONDS = 4.0
 
 
 class HttpMarketFeed:
@@ -108,53 +116,65 @@ class HttpMarketFeed:
         toman_sources: tuple[TomanSource, ...] = DEFAULT_TOMAN_SOURCES,
         binance_url: str = _DEFAULT_BINANCE,
         timeout_seconds: float = 10.0,
+        source_timeout_seconds: float = SOURCE_TIMEOUT_SECONDS,
     ) -> None:
         self.toman_sources = toman_sources
         self.binance_url = binance_url
         self.timeout = timeout_seconds
+        self.source_timeout = source_timeout_seconds
 
     async def fetch(
         self, assets: tuple[str, ...], *, include_usdt_irt: bool = True
     ) -> RawMarketQuotes:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             usdt_irt = await self._usdt_irt_toman(client) if include_usdt_irt else Decimal("0")
-            asset_usdt: dict[str, Decimal] = {}
-            for asset in assets:
-                asset_usdt[asset] = await self._binance_usdt(client, asset)
-        return RawMarketQuotes(usdt_irt=usdt_irt, asset_usdt=asset_usdt)
+            prices = await asyncio.gather(
+                *(self._binance_usdt(client, asset) for asset in assets)
+            )
+        return RawMarketQuotes(usdt_irt=usdt_irt, asset_usdt=dict(zip(assets, prices, strict=True)))
 
     async def _usdt_irt_toman(self, client: httpx.AsyncClient) -> Decimal:
-        """Median toman price of USDT across the exchanges that answer."""
+        """Median toman price of USDT across the exchanges that agree."""
         results = await asyncio.gather(
             *(self._one_toman(client, source) for source in self.toman_sources)
         )
         prices = {name: price for name, price in results if price is not None}
+        listed = ", ".join(f"{k}={v}" for k, v in sorted(prices.items())) or "none"
         if not prices:
             raise NoTomanRateError("no exchange returned a USDT toman price")
-        median = statistics.median(prices.values())
-        logger.info(
-            "usdt toman rate=%s from %s",
-            median,
-            ", ".join(f"{k}={v}" for k, v in sorted(prices.items())),
-        )
-        return Decimal(median)
+        center = Decimal(statistics.median(prices.values()))
+        agreeing = {
+            name: price
+            for name, price in prices.items()
+            if abs(price - center) <= center * AGREEMENT_SHARE
+        }
+        if len(agreeing) < MIN_AGREEING:
+            logger.error("usdt toman sources disagree: %s", listed)
+            raise NoTomanRateError(f"fewer than {MIN_AGREEING} exchanges agree: {listed}")
+        dropped = sorted(set(prices) - set(agreeing))
+        if dropped:
+            logger.warning("usdt toman outliers dropped=%s from %s", dropped, listed)
+        rate = Decimal(statistics.median(agreeing.values()))
+        logger.info("usdt toman rate=%s from %s", rate, listed)
+        return rate
 
     async def _one_toman(
         self, client: httpx.AsyncClient, source: TomanSource
     ) -> tuple[str, Decimal | None]:
+        """One exchange's price; any failure or odd value counts as no answer."""
         try:
-            response = await client.get(source.url, params=source.params or None)
+            async with asyncio.timeout(self.source_timeout):
+                response = await client.get(source.url, params=source.params or None)
             response.raise_for_status()
             price = source.parse(response.json())
+            if not price.is_finite() or price <= 0:
+                raise ValueError(f"unusable price {price}")
         except Exception as exc:
             logger.warning(
                 "usdt toman source failed source=%s error=%s",
                 source.name,
                 type(exc).__name__,
             )
-            return source.name, None
-        if price <= 0:
-            logger.warning("usdt toman source non-positive source=%s", source.name)
             return source.name, None
         return source.name, price
 

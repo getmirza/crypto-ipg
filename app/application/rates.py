@@ -227,8 +227,8 @@ class RateService:
             "USDT": "peg",
             "USDC": "peg",
             "COIN": "config",
-            "IRR": "config" if not need_irr else "nobitex",
-            "IRT": "config" if not need_irr else "nobitex",
+            "IRR": "config" if not need_irr else "iran_exchanges",
+            "IRT": "config" if not need_irr else "iran_exchanges",
         }
         for asset in CRYPTO_ASSETS:
             override_key = f"{asset}_USDT"

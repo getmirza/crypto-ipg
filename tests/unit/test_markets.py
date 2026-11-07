@@ -91,9 +91,11 @@ async def test_toman_rate_survives_exchanges_that_are_down() -> None:
 
 
 @pytest.mark.asyncio
-async def test_one_exchange_is_enough() -> None:
-    quotes = await _fetch(FakeClient(down=frozenset({"nobitex", "wallex", "tabdeal"})))
-    assert quotes.usdt_irt == Decimal("268936")
+async def test_a_lone_exchange_is_not_trusted() -> None:
+    """One exchange alone could be in the wrong unit; refuse instead of guessing."""
+    client = FakeClient(down=frozenset({"nobitex", "wallex", "tabdeal"}))
+    with pytest.raises(NoTomanRateError):
+        await _fetch(client)
 
 
 @pytest.mark.asyncio
@@ -120,3 +122,49 @@ async def test_binance_skipped_when_no_assets() -> None:
     quotes = await _fetch(client)
     assert quotes.asset_usdt == {}
     assert not any("binance" in url for url in client.urls)
+
+
+@pytest.mark.asyncio
+async def test_an_exchange_in_the_wrong_unit_is_dropped() -> None:
+    """Exir reporting rials (x10) must not move the price."""
+    client = FakeClient()
+    with patch.dict(EXIR_TICKER, {"last": 2689360}):
+        quotes = await _fetch(client)
+    # median of nobitex 269800, wallex 268700, tabdeal 269300
+    assert quotes.usdt_irt == Decimal("269300")
+
+
+@pytest.mark.asyncio
+async def test_two_exchanges_that_disagree_are_refused() -> None:
+    client = FakeClient(down=frozenset({"nobitex", "wallex"}))
+    with patch.dict(EXIR_TICKER, {"last": 2689360}):
+        with pytest.raises(NoTomanRateError):
+            await _fetch(client)
+
+
+@pytest.mark.asyncio
+async def test_a_nan_price_counts_as_no_answer() -> None:
+    with patch.dict(EXIR_TICKER, {"last": "NaN"}):
+        quotes = await _fetch(FakeClient())
+    # median of nobitex 269800, wallex 268700, tabdeal 269300
+    assert quotes.usdt_irt == Decimal("269300")
+
+
+@pytest.mark.asyncio
+async def test_a_slow_exchange_is_cut_off() -> None:
+    """A source that hangs is dropped after the per-source limit."""
+    import asyncio
+    import time
+
+    class SlowWallex(FakeClient):
+        async def get(self, url: str, params: dict[str, str] | None = None) -> MagicMock:
+            if "wallex" in url:
+                await asyncio.sleep(30)
+            return await super().get(url, params)
+
+    started = time.monotonic()
+    with patch("app.infrastructure.markets.httpx.AsyncClient", return_value=SlowWallex()):
+        quotes = await HttpMarketFeed(source_timeout_seconds=0.2).fetch(())
+    assert time.monotonic() - started < 2
+    # nobitex 269800, tabdeal 269300, exir 268936
+    assert quotes.usdt_irt == Decimal("269300")
