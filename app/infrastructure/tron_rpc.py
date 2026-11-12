@@ -167,8 +167,13 @@ class TronRpcGateway:
         self, url: str, after_block: int | None
     ) -> list[BlockchainTransaction]:
         latest = await self._latest_block_on(url)
-        self.last_head_block = latest
         solid = await self._latest_solid_block_on(url)
+        # Load-balanced public endpoints can answer the two head calls from
+        # different backends, so the head may come back below the solid head.
+        # A solid block is never ahead of the real head; trust the solid head
+        # as a floor so confirmations stay positive (CRYPTO-IPG-12).
+        latest = max(latest, solid)
+        self.last_head_block = latest
         self.last_safe_head_block = solid
         start = solid if after_block is None else after_block + 1
         end = min(solid, start + self.max_blocks_per_scan - 1)
