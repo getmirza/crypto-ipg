@@ -156,6 +156,51 @@ async def test_missing_block_far_below_solid_head_is_history_unavailable() -> No
         await gateway.scan(Network.TRON, after_block=10)
 
 
+async def test_stale_head_below_solid_head_does_not_crash_scan() -> None:
+    # Production (CRYPTO-IPG-12): a load-balanced public endpoint answered
+    # /wallet/getnowblock from a lagging backend (head 87923776) while the
+    # solid head came from an up-to-date one (87923821). Solid blocks can
+    # never be ahead of the real head, so the scan must not compute negative
+    # confirmations.
+    block = {
+        "block_header": {"raw_data": {"number": 87923821, "timestamp": 1704067200000}},
+        "transactions": [
+            {
+                "txID": "trx-native",
+                "raw_data": {
+                    "contract": [
+                        {
+                            "type": "TransferContract",
+                            "parameter": {
+                                "value": {
+                                    "owner_address": "TSender",
+                                    "to_address": "TReceiver",
+                                    "amount": 1_000_000,
+                                }
+                            },
+                        }
+                    ]
+                },
+            }
+        ],
+    }
+    gateway = TronRpcGateway(
+        rpc_url="https://tron.example",
+        tokens={},
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                _tron_chain(latest=87923776, solid=87923821, block=block, info={})
+            )
+        ),
+    )
+
+    transactions = await gateway.scan(Network.TRON, after_block=87923820)
+
+    assert [tx.confirmations for tx in transactions] == [1]
+    assert gateway.last_scanned_block == 87923821
+    assert gateway.last_head_block == 87923821
+
+
 async def test_token_transfer_without_transaction_info_is_not_skipped() -> None:
     block = {
         "block_header": {"raw_data": {"number": 100, "timestamp": 1704067200000}},
