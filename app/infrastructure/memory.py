@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
@@ -54,6 +55,16 @@ class InMemoryPaymentRepository:
             ),
             None,
         )
+
+    async def find_known_targets(
+        self, network: Network, addresses: Collection[str]
+    ) -> set[str]:
+        wanted = {address.lower() for address in addresses}
+        return {
+            payment.wallet_address.lower()
+            for payment in self.items.values()
+            if payment.network is network and payment.wallet_address.lower() in wanted
+        }
 
     async def find_expirable(
         self, before: datetime, *, network: Network | None = None, limit: int = 100

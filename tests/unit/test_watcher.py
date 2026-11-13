@@ -1067,3 +1067,52 @@ async def test_first_scan_after_a_restart_behind_the_chain_does_not_alert(
     assert not any(r.levelno >= logging.ERROR for r in caplog.records)
     assert any("lag trend not known yet" in m for m in caplog.messages)
     assert sentry.stalled() == []
+
+
+class _CountingRepository(InMemoryPaymentRepository):
+    """Counts the per-transfer lookups a scan makes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.per_transfer_lookups = 0
+
+    async def find_by_target(self, network: Network, address: str) -> Any:
+        self.per_transfer_lookups += 1
+        return await super().find_by_target(network, address)
+
+    async def find_by_transaction(self, network: Network, tx_hash: str) -> Any:
+        self.per_transfer_lookups += 1
+        return await super().find_by_transaction(network, tx_hash)
+
+
+async def test_scan_does_not_query_the_database_once_per_unrelated_transfer() -> None:
+    # CRYPTO-IPG-13: a 100-block BSC scan carries ~10,000 transfers. Two
+    # database lookups for each of them took longer than BSC needs to make
+    # those blocks, so the watcher fell further behind the chain on every scan.
+    provider = _Provider(Network.BSC)
+    repository = _CountingRepository()
+    service = PaymentService(
+        repository=repository,
+        providers={provider.network: provider},
+        events=InMemoryEventPublisher(),
+        payment_base_url="https://gateway.example/pay",
+    )
+    payment = await _create_payment(service, Network.BSC, "5")
+    unrelated = [
+        _transfer(Network.BSC, f"0x{index:040x}", "1", f"0x{index:064x}") for index in range(1_000)
+    ]
+    # Node answers carry lower-case addresses; the stored target is checksummed.
+    paid = _transfer(Network.BSC, payment.wallet_address.lower(), "5", "tx-paid")
+    provider.transactions = [*unrelated, paid]
+    provider.scan_to = 150
+    watcher = TransactionWatcher(service, provider)  # type: ignore[arg-type]
+
+    handled = await watcher.scan_once(after_block=130)
+
+    assert handled == 1
+    stored = await repository.get(payment.id)
+    assert stored is not None
+    assert stored.status is PaymentStatus.CONFIRMING
+    # Only the transfer to our own deposit address is looked up one by one
+    # (a few lookups while it is recorded), not the 1,000 unrelated ones.
+    assert repository.per_transfer_lookups < 10

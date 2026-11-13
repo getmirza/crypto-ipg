@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -79,6 +80,12 @@ class PaymentRepository(Protocol):
     async def find_by_target(
         self, network: Network, address: str
     ) -> PaymentIntent | None: ...
+
+    # Which of ``addresses`` are deposit addresses of an intent, lower-cased.
+    # One call per scan, so a scan does not query once per chain transfer.
+    async def find_known_targets(
+        self, network: Network, addresses: Collection[str]
+    ) -> set[str]: ...
 
     async def find_by_transaction(self, network: Network, tx_hash: str) -> PaymentIntent | None: ...
 
