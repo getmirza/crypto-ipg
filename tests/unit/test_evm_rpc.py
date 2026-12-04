@@ -932,3 +932,67 @@ async def test_rate_limited_block_of_the_only_endpoint_is_transient() -> None:
 def test_scan_size_and_concurrency_must_be_positive(options: dict[str, int]) -> None:
     with pytest.raises(ValueError, match="at least 1"):
         _gateway(_chain(100, []), **options)
+
+
+async def test_log_range_with_too_many_results_is_split_and_the_prefix_scanned() -> None:
+    # CRYPTO-IPG-14: 100 busy BSC blocks hold more than 20000 USDT/USDC
+    # transfers, so publicnode refuses the range. The same range was asked
+    # again on every scan and the BSC watcher stalled for good.
+    log_ranges: list[tuple[int, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "eth_blockNumber":
+            return _result(hex(120))
+        if payload["method"] == "eth_getBlockByNumber":
+            number = int(payload["params"][0], 16)
+            block = _block(number)
+            block["transactions"] = [
+                {
+                    "hash": f"0xnative{number}",
+                    "from": "0x3333333333333333333333333333333333333333",
+                    "to": _TARGET,
+                    "value": hex(10**18),
+                }
+            ]
+            return _result(block)
+        query = payload["params"][0]
+        start, end = int(query["fromBlock"], 16), int(query["toBlock"], 16)
+        log_ranges.append((start, end))
+        if end - start + 1 > 3:
+            return _error(
+                -32602,
+                f"query exceeds max results 20000, retry with the range {start}-{start + 2}",
+            )
+        return _result([_log(block=101, tx_hash="0xtoken", amount=25_000_000)])
+
+    gateway = _gateway(handler, max_blocks_per_scan=5)
+
+    transactions = await gateway.scan(Network.POLYGON, after_block=99)
+
+    assert log_ranges == [(100, 104), (100, 102)]
+    # Blocks past the logged range are left for the next scan, natives too,
+    # so no token transfer in them is skipped.
+    assert sorted(tx.tx_hash for tx in transactions) == [
+        "0xnative100",
+        "0xnative101",
+        "0xnative102",
+        "0xtoken",
+    ]
+    assert gateway.last_scanned_block == 102
+
+
+async def test_single_block_with_too_many_log_results_is_not_skipped() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload["method"] == "eth_blockNumber":
+            return _result(hex(120))
+        if payload["method"] == "eth_getBlockByNumber":
+            return _result(_block(int(payload["params"][0], 16)))
+        return _error(-32602, "query exceeds max results 20000")
+
+    gateway = _gateway(handler, max_blocks_per_scan=5)
+
+    with pytest.raises(RpcResponseError, match="max results"):
+        await gateway.scan(Network.POLYGON, after_block=99)
+    assert gateway.last_scanned_block is None
