@@ -16,12 +16,14 @@ from app.infrastructure.rpc_endpoints import RpcEndpointPool
 from app.infrastructure.rpc_errors import (
     EndpointMisconfiguredError,
     HistoryUnavailableError,
+    LogRangeTooLargeError,
     NodeBehindError,
     RpcError,
     RpcResponseError,
     TransientRpcError,
     endpoint_label,
     is_history_unavailable_message,
+    is_log_range_too_large_message,
     is_node_behind_message,
     is_transient_http_status,
     is_transient_rpc_message,
@@ -137,6 +139,8 @@ class EvmRpcGateway:
             message = f"{self.network.value} RPC error from {host} ({method}): {error}"
             if is_history_unavailable_message(text):
                 raise HistoryUnavailableError(message)
+            if method == "eth_getLogs" and is_log_range_too_large_message(text):
+                raise LogRangeTooLargeError(message)
             if is_node_behind_message(text, method=method):
                 raise NodeBehindError(message)
             if is_transient_rpc_message(text):
@@ -303,7 +307,22 @@ class EvmRpcGateway:
             last_processed = block_number
             last_block_time = observed_at
         if self.tokens and last_processed is not None and last_processed >= start:
-            logs = await self._get_logs(url, start, last_processed, latest, blocks)
+            logs, logged_end = await self._get_logs(
+                url, start, last_processed, latest, blocks
+            )
+            if logged_end < last_processed:
+                # Too many logs for the whole range: only the logged prefix
+                # counts as scanned, so drop the native transfers past it; the
+                # next scan starts right after it.
+                transactions = [
+                    tx
+                    for tx in transactions
+                    if tx.block_number is not None and tx.block_number <= logged_end
+                ]
+                last_processed = logged_end
+                last_block_time = datetime.fromtimestamp(
+                    int(blocks[logged_end]["timestamp"], 16), UTC
+                )
             contracts = {token.address: (symbol, token) for symbol, token in self.tokens.items()}
             for log in logs:
                 contract_data = contracts.get(log["address"].lower())
@@ -386,28 +405,35 @@ class EvmRpcGateway:
         end: int,
         latest: int,
         blocks: dict[int, dict[str, Any]],
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], int]:
         """
         Fetch token logs for blocks already fetched, retrying a lagging backend.
 
         Our range never passes the head the endpoint reported, so a range or
         unknown-block error means the load balancer routed this call to a
         backend that is behind. Each retry is balanced again.
+
+        A range with more logs than the provider returns at once is halved
+        until it fits. Returns the logs and the last block they cover.
         """
-        query = {
-            "fromBlock": hex(start),
-            "toBlock": hex(end),
-            "address": [token.address for token in self.tokens.values()],
-            "topics": [TRANSFER_TOPIC],
-        }
         delays = list(self.log_retry_delays)
         attempts = 0
         while True:
             attempts += 1
+            query = {
+                "fromBlock": hex(start),
+                "toBlock": hex(end),
+                "address": [token.address for token in self.tokens.values()],
+                "topics": [TRANSFER_TOPIC],
+            }
             try:
                 logs = await self._rpc(url, "eth_getLogs", [query])
                 self._check_logs_match_blocks(url, logs, blocks)
-                return list(logs)
+                return list(logs), end
+            except LogRangeTooLargeError:
+                if end == start:
+                    raise
+                end = start + (end - start) // 2
             except NodeBehindError as exc:
                 if not delays:
                     raise NodeBehindError(

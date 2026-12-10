@@ -23,6 +23,14 @@ _NODE_BEHIND_LOG_MARKERS = (
     "unknown block",
 )
 
+# eth_getLogs range holds more logs than the provider returns at once.
+# bsc-rpc.publicnode.com: "query exceeds max results 20000, retry with the
+# range A-B"; geth-style nodes: "query returned more than 10000 results".
+_LOG_RANGE_TOO_LARGE_MARKERS = (
+    "exceeds max results",
+    "query returned more than",
+)
+
 _TRANSIENT_HTTP_STATUSES = frozenset({403, 429})
 _TRANSIENT_RPC_MARKERS = (
     "limit exceeded",
@@ -63,6 +71,15 @@ class RpcResponseError(RpcError, RuntimeError):
     """
 
 
+class LogRangeTooLargeError(RpcResponseError):
+    """
+    eth_getLogs refused the range for holding too many logs; ask a smaller one.
+
+    The same range fails the same way on every retry. If even one block is
+    too large it stays an unclassified error, as before.
+    """
+
+
 class EndpointMisconfiguredError(RpcError):
     """The endpoint serves another chain or would silently drop logs; never use it."""
 
@@ -89,6 +106,11 @@ def is_node_behind_message(message: str, *, method: str | None = None) -> bool:
     return method == "eth_getLogs" and any(
         marker in lowered for marker in _NODE_BEHIND_LOG_MARKERS
     )
+
+
+def is_log_range_too_large_message(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _LOG_RANGE_TOO_LARGE_MARKERS)
 
 
 def is_transient_http_status(status_code: int) -> bool:
