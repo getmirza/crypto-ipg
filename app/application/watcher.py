@@ -231,8 +231,18 @@ class TransactionWatcher:
             self.state.cursor = cursor
         transactions = await self.provider.scan_transactions(cursor)
         report.txs_seen = len(transactions)
+        # A busy chain (BSC: ~10,000 transfers per 100 blocks) almost never
+        # pays one of our addresses. Asking the database about every transfer
+        # made a scan slower than the chain itself, so first find, in one
+        # query, the transfers that reach a deposit address of ours. For any
+        # other transfer observe_transaction can only end in PaymentNotFound.
+        known_targets = await self.service.repository.find_known_targets(
+            network, {transaction.to_address for transaction in transactions}
+        )
         handled = 0
         for transaction in transactions:
+            if transaction.to_address.lower() not in known_targets:
+                continue
             try:
                 await self.service.observe_transaction(transaction)
             except PaymentNotFound:

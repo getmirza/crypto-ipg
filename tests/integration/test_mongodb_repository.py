@@ -136,3 +136,20 @@ async def test_mongo_repository_finds_expirable_and_target_payments() -> None:
     assert by_target.status is PaymentStatus.EXPIRED
     assert await repository.find_waiting_by_target(Network.TRON, "TExpiredTarget") is None
     assert await repository.find_by_target(Network.BSC, "TExpiredTarget") is None
+
+
+async def test_known_targets_match_checksummed_addresses_in_one_query() -> None:
+    # Stored EVM targets are checksummed; node answers are lower case.
+    await _init_mongomock()
+    now = datetime.now(UTC)
+    repository = MongoPaymentRepository()
+    checksummed = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"
+    await repository.save(_intent(Network.BSC, checksummed, created=now))
+    await repository.save(_intent(Network.ETHEREUM, "0x" + "1" * 40, created=now))
+
+    known = await repository.find_known_targets(
+        Network.BSC, {checksummed.lower(), "0x" + "1" * 40, "0x" + "2" * 40}
+    )
+
+    assert known == {checksummed.lower()}
+    assert await repository.find_known_targets(Network.BSC, set()) == set()

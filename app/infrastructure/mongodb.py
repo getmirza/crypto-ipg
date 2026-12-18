@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Collection
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -322,6 +323,20 @@ class MongoPaymentRepository:
             "wallet_address": {"$regex": f"^{re.escape(address)}$", "$options": "i"},
         })
         return self._to_domain(document)
+
+    async def find_known_targets(
+        self, network: Network, addresses: Collection[str]
+    ) -> set[str]:
+        # Stored EVM addresses are checksummed (mixed case) while nodes answer
+        # in lower case, so an exact $in would miss them. Reading this
+        # network's deposit addresses is covered by the (network,
+        # wallet_address) index and costs one round trip per scan, instead of
+        # two lookups for every transfer on the chain.
+        wanted = {address.lower() for address in addresses}
+        if not wanted:
+            return set()
+        stored = await PaymentDocument.distinct("wallet_address", {"network": network.value})
+        return {address.lower() for address in stored} & wanted
 
     async def find_expirable(
         self, before: datetime, *, network: Network | None = None, limit: int = 100
